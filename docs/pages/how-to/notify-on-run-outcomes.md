@@ -48,14 +48,15 @@ Every Kedro node is its own Azure ML step and its own Kedro session, so the plug
 | Event | Posted by | When |
 |---|---|---|
 | `start` | The designated root step | At its pipeline start, without waiting for other roots |
-| `failure` | The step that raised | From its pipeline-error hook, naming the node and the first 250 characters of the exception |
+| `failure` | The step that raised | From its pipeline-error hook, naming the node and the first 250 characters of the exception. With `group_failures`, only when the failure starts an outage or a reminder is due |
 | `success` | The designated leaf step | After its own node, once every sibling leaf's run is in a terminal state and all finished |
 | `warning` | The designated leaf step | When the job finished but a step marked itself degraded, and the outage is new, has a new table, or has lasted `warning_repeat_hours` since the last message |
 | `recovered` | The designated leaf step | On the first finished run without a degraded step after one with |
+| `resolved` | The designated leaf step | With `group_failures`, on the first finished run after a failing run, once per failure outage of that run |
 
 Two edge cases keep the "one outcome per job" promise:
 
-- **A sibling leaf died without running its error hook** (killed for memory, cancelled). The outcome step sees the sibling's run failed or killed with no `kedro.error` tag on it, and posts one `failure` naming that sibling. A sibling that raised normally carries the tag and already posted, so the outcome step stays silent.
+- **A sibling leaf died without running its error hook** (killed for memory, cancelled). The outcome step sees the sibling's run failed or killed with no `kedro.error` tag on it, and posts one `failure` naming that sibling. With `group_failures`, each such sibling is a failure outage of its own. A sibling that raised normally carries the tag and already reported, so the outcome step stays silent.
 - **A sibling never reaches a terminal state within `wait_timeout`.** The outcome step posts an `unknown` message naming the pending siblings. Silence is the failure mode this feature exists to remove, so the cap produces a message rather than nothing.
 
 ## Report runs that served degraded output
@@ -99,11 +100,45 @@ The outage state is written as `kedro.*` tags on the job's root run (`kedro.job_
 an `experiment_name`. With `success` also subscribed, a degraded run posts its `warning`
 instead of `success`.
 
-Whether Azure ML cancels a job's remaining steps when one fails depends on the pipeline job's `continue_on_step_failure` setting, which the plugin does not set. Either way each raising step posts its own `failure`, so two steps failing at the same moment produce two messages.
+Whether Azure ML cancels a job's remaining steps when one fails depends on the pipeline job's `continue_on_step_failure` setting, which the plugin does not set. Either way each raising step reports its own `failure`, so two steps failing at the same moment produce two messages, and two failure outages with `group_failures`.
 
 !!! warning "Jobs killed at the root are not reported"
 
     A job-level timeout, a cancellation from Studio, or a preempted single-leaf job ends the step processes with a signal. No hook runs, so no message is posted. Cover that gap with an Azure Monitor alert on the workspace's failed and cancelled runs.
+
+## Report a repeated failure once
+
+A job that fails the same way on every run posts the same `failure` on every run. Set
+`group_failures` to report it once per *failure outage*: consecutive failing runs that fail
+in the same node with the same exception type. The error text is not compared, because it
+often names a time that changes from run to run.
+
+```yaml
+notifications:
+  alerts:
+    token_env: SLACK_BOT_TOKEN
+    channel: C0123456789
+    events: [failure, resolved]
+    group_failures: true
+```
+
+The step that raised compares its run with the job's previous run:
+
+- The first failing run of an outage posts a `failure`. Through the Slack API it opens a
+  new thread.
+- Later runs of the same outage post nothing, except a reminder in the outage's thread on
+  the schedule of a [degraded outage's reminder](#report-runs-that-served-degraded-output).
+- A failure in another node, or with another exception type, starts a new outage with its
+  own top-level message. The replaced outage's thread gets no closing message.
+- The first finished run posts `resolved` in the thread of each outage of the failing run
+  before it.
+- A step that ended without reporting is an outage of its own, with the exception type
+  `StepEndedWithoutReporting`.
+
+The previous run is the job's newest run that started before this one and recorded a
+failure state, so an older run that finishes late never closes a newer run's outage. The
+state is written as `kedro.*` tags on the failing step's own run and on the job's root run.
+Grouped failures do not reply under the run's `start` message.
 
 ## Shape the message
 
@@ -161,13 +196,14 @@ notifications:
 
 `webhook_env` may stay as a fallback: a step whose environment lacks the token posts through the webhook instead. The payload builder is unchanged. The plugin adds the `channel`, and for an outcome the `thread_ts` and `reply_broadcast` fields, to whatever the builder returns, so a payload of `text`, `blocks`, and `attachments` posts the same either way.
 
-The thread works through MLflow. The announcer step tags the job's root run with the timestamp Slack returned for `start` (tag `kedro.notify_thread`), and the step that posts an outcome reads it back. A job without the `mlflow` extra, or one whose definition leaves out `start`, posts its outcomes as plain channel messages.
+The thread works through MLflow. The announcer step tags the job's root run with the timestamp Slack returned for `start` (tag `kedro.notify_thread`), and the step that posts an outcome reads it back. A job without the `mlflow` extra, or one whose definition leaves out `start`, posts its outcomes as plain channel messages. Outage messages (`warning`, `recovered`, grouped `failure` and `resolved`) thread under the outage's first message instead.
 
 ## Requirements and limits
 
 - Posting uses the standard library with a 10 second timeout. Any error is logged at WARNING and swallowed; a webhook or Slack outage never fails a step. Neither the URL nor the token is ever logged. A reply Slack refuses (for example `not_in_channel` before the app is invited) is logged with Slack's error code.
 - `wait_timeout` must be below the job's `limits.timeout`; configuration loading rejects anything else.
 - A job that enables `success` on a pipeline with more than one leaf must declare `experiment_name` and run with the `mlflow` extra installed, so the outcome step can find its sibling runs. Compilation rejects a multi-leaf job without an experiment name.
+- `group_failures` needs an `experiment_name` and the `mlflow` extra to find the job's previous run. Without them every failure posts at top level, as the first message of a new outage.
 
 ## See also
 

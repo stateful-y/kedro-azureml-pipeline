@@ -434,13 +434,22 @@ class TestNotificationConfig:
             NotificationConfig(webhook_env="X", events=["start"], payload=payload)
 
     def test_invalid_event_rejected(self):
-        with pytest.raises(ValidationError, match="'start', 'success', 'failure', 'warning' or 'recovered'"):
+        with pytest.raises(
+            ValidationError, match="'start', 'success', 'failure', 'warning', 'recovered' or 'resolved'"
+        ):
             NotificationConfig(webhook_env="X", events=["bogus"])
 
     def test_warning_and_recovered_events_parse_with_their_defaults(self):
         cfg = NotificationConfig(webhook_env="X", events=["failure", "warning", "recovered"])
         assert cfg.events == ["failure", "warning", "recovered"]
         assert (cfg.warning_repeat_hours, cfg.warning_repeat_tolerance_minutes) == (24, 15)
+
+    def test_failures_are_not_grouped_by_default(self):
+        assert NotificationConfig(webhook_env="X", events=["failure"]).group_failures is False
+
+    def test_grouped_failures_with_resolved_parse(self):
+        cfg = NotificationConfig(webhook_env="X", events=["failure", "resolved"], group_failures=True)
+        assert (cfg.events, cfg.group_failures) == (["failure", "resolved"], True)
 
     @pytest.mark.parametrize(
         ("field", "value"), [("warning_repeat_hours", 0), ("warning_repeat_tolerance_minutes", -1)]

@@ -23,6 +23,12 @@ reads the tag from every step of the job, compares the job with its previous com
 run, and posts a ``warning`` when an outage starts, a reminder when it lasts, and
 ``recovered`` when it ends. The outage's state is written on the job's root run, and its
 follow-up messages reply in the thread of its first warning.
+
+With ``group_failures``, failures are reported once per failure outage: consecutive
+failing runs that fail in the same node with the same exception type. The failing step
+compares its run with the job's previous run, posts ``failure`` when an outage starts and
+a reminder when it lasts, and writes the outage on its own step run. The poster of the
+first finished run after an outage posts ``resolved`` in the outage's thread.
 """
 
 from __future__ import annotations
@@ -67,8 +73,20 @@ DEGRADED_SINCE_TAG = "kedro.notify_degraded_since"
 LAST_POST_TAG = "kedro.notify_last_post_run_start"
 WARNING_TABLES_TAG = "kedro.notify_warning_tables"
 OUTAGE_THREAD_TAG = "kedro.notify_outage_thread"
+# The failure-outage state. A failing step writes the outage on its own step run, so
+# two steps failing at once never overwrite each other; the root run carries the state
+# and a job tag of its own, so failing runs stay out of the degraded lookup.
+FAILURE_STATE_TAG = "kedro.notify_failure_state"
+FAILURE_JOB_TAG = "kedro.notify_failure_job"
+FAILURE_SIGNATURE_TAG = "kedro.notify_failure_signature"
+FAILING_SINCE_TAG = "kedro.notify_failing_since"
+FAILURE_LAST_POST_TAG = "kedro.notify_failure_last_post"
+FAILURE_THREAD_TAG = "kedro.notify_failure_thread"
+UNREPORTED_ERROR_TYPE = "StepEndedWithoutReporting"
+UNREPORTED_ERROR = "step ended without reporting (killed or cancelled)"
 CLEAN = "clean"
 DEGRADED = "degraded"
+FAILING = "failing"
 PREVIOUS_RUNS_SCANNED = 50
 SLACK_POST_MESSAGE_URL = "https://slack.com/api/chat.postMessage"
 _IDENTIFIER_VARS = (
@@ -87,8 +105,8 @@ class NotificationEvent:
     Parameters
     ----------
     event : str
-        ``"start"``, ``"success"``, ``"failure"``, ``"warning"``, ``"recovered"``, or
-        ``"unknown"`` when the poster gave up waiting for its siblings.
+        ``"start"``, ``"success"``, ``"failure"``, ``"warning"``, ``"recovered"``,
+        ``"resolved"``, or ``"unknown"`` when the poster gave up waiting for its siblings.
     job_name : str
         Name of the job in ``azureml.yml``.
     display_name : str
@@ -99,7 +117,7 @@ class NotificationEvent:
         Kedro environment the step runs with.
     node : str or None
         Node the step ran; for ``failure`` the node that raised, or the sibling
-        that died without reporting.
+        that died without reporting; for ``resolved`` the outage's failed node.
     error : str or None
         First characters of the exception for ``failure``; the pending sibling
         names for ``unknown``.
@@ -117,7 +135,14 @@ class NotificationEvent:
         For ``warning`` and ``recovered``, when the outage's first degraded run started,
         as an ISO 8601 UTC instant.
     reminder : bool
-        For ``warning``, whether it repeats an outage already reported.
+        For ``warning`` and a grouped ``failure``, whether it repeats an outage
+        already reported.
+    error_type : str or None
+        For ``failure``, the exception's type name, ``StepEndedWithoutReporting`` for
+        a step that died without reporting; for ``resolved``, the outage's type.
+    failing_since : str or None
+        For a grouped ``failure`` and ``resolved``, when the failure outage's first
+        run started, as an ISO 8601 UTC instant.
 
     See Also
     --------
@@ -139,6 +164,8 @@ class NotificationEvent:
     warnings: tuple[str, ...] = ()
     degraded_since: str | None = None
     reminder: bool = False
+    error_type: str | None = None
+    failing_since: str | None = None
 
 
 @dataclass(frozen=True)
@@ -263,6 +290,94 @@ def decide_outage(
     return OutageDecision(None, state=state)
 
 
+@dataclass(frozen=True)
+class FailureDecision:
+    """What a failing step does about its job's failure outage, and the state it writes.
+
+    Parameters
+    ----------
+    post : str or None
+        ``"failure"``, or ``None`` to post nothing.
+    reminder : bool
+        The failure repeats an outage already reported.
+    thread : str or None
+        The outage's thread to reply in, or ``None`` to post a new top-level message.
+    state : dict of str to str
+        The tags to write on the failing step's run.
+
+    See Also
+    --------
+    [decide_failure][kedro_azureml_pipeline.hooks.notify.decide_failure] : Makes the decision.
+    """
+
+    post: str | None
+    reminder: bool = False
+    thread: str | None = None
+    state: dict[str, str] = field(default_factory=dict)
+
+
+def decide_failure(
+    open_outages: Mapping[str, Mapping[str, str]],
+    signature: str,
+    run_start_ms: int,
+    *,
+    repeat_ms: int,
+    tolerance_ms: int,
+) -> FailureDecision:
+    """Decide the message and the state for a failure, from the previous run's open outages.
+
+    ==========================  =======================================================
+    previous run                this run fails with signature S
+    ==========================  =======================================================
+    none, clean, or S not open  ``failure`` at top level, starting the outage
+    S open                      a reminder in S's thread once ``repeat - tolerance`` has
+                                passed since the run that last posted; else nothing
+    ==========================  =======================================================
+
+    An open outage whose signature this run does not carry ends with no message. Times
+    are run start times, as in
+    [decide_outage][kedro_azureml_pipeline.hooks.notify.decide_outage].
+
+    Parameters
+    ----------
+    open_outages : Mapping of str to Mapping of str to str
+        The previous run's open outages, by signature, each with its step run's tags;
+        empty when the previous run finished or there is none.
+    signature : str
+        This failure's ``node|exception type``.
+    run_start_ms : int
+        This run's start, in epoch milliseconds.
+    repeat_ms : int
+        The reminder interval, in milliseconds.
+    tolerance_ms : int
+        How much earlier than the interval a reminder may come, in milliseconds.
+
+    Returns
+    -------
+    FailureDecision
+        What to post, where, and the state to write.
+    """
+    outage = open_outages.get(signature)
+    if outage is None:
+        start = str(run_start_ms)
+        state = {FAILURE_SIGNATURE_TAG: signature, FAILING_SINCE_TAG: start, FAILURE_LAST_POST_TAG: start}
+        return FailureDecision("failure", state=state)
+    last_post = int(outage.get(FAILURE_LAST_POST_TAG) or 0)
+    thread = outage.get(FAILURE_THREAD_TAG) or None
+    state = {
+        FAILURE_SIGNATURE_TAG: signature,
+        FAILING_SINCE_TAG: outage.get(FAILING_SINCE_TAG) or str(run_start_ms),
+        FAILURE_LAST_POST_TAG: str(last_post),
+    }
+    if thread:
+        state[FAILURE_THREAD_TAG] = thread
+    if run_start_ms - last_post >= repeat_ms - tolerance_ms:
+        return FailureDecision(
+            "failure", reminder=True, thread=thread, state={**state, FAILURE_LAST_POST_TAG: str(run_start_ms)}
+        )
+    return FailureDecision(None, thread=thread, state=state)
+
+
 def _iso_from_ms(value: str | None) -> str | None:
     """An epoch-millisecond tag value as an ISO 8601 UTC instant, or ``None``."""
     if not value:
@@ -341,6 +456,10 @@ def default_payload(event: NotificationEvent) -> dict[str, Any]:
         text = f"[start] {where} started."
     elif event.event == "success":
         text = f"[success] {where} finished{_elapsed(event)}."
+    elif event.event == "failure" and event.reminder:
+        text = (
+            f"[failure] reminder: {where} still fails in node {event.node} since {event.failing_since}: {event.error}"
+        )
     elif event.event == "failure":
         text = f"[failure] {where} failed in node {event.node}{_elapsed(event)}: {event.error}"
     elif event.event == "warning":
@@ -348,6 +467,11 @@ def default_payload(event: NotificationEvent) -> dict[str, Any]:
         text = f"{label} {where} ran degraded since {event.degraded_since}: {'; '.join(event.warnings)}"
     elif event.event == "recovered":
         text = f"[recovered] {where} is no longer degraded (since {event.degraded_since})."
+    elif event.event == "resolved":
+        text = (
+            f"[resolved] {where} no longer fails in node {event.node} "
+            f"({event.error_type}, since {event.failing_since})."
+        )
     else:
         text = f"[unknown] {where}: outcome unknown{_elapsed(event)}. Still pending: {event.error}"
     link = event.studio_url or event.root_run_id
@@ -380,10 +504,12 @@ class NotificationHook:
     Lifecycle
     ---------
     1. ``before_pipeline_run``: records the start time; the announcer posts ``start``.
-    2. ``on_pipeline_error``: the raising step posts ``failure``.
+    2. ``on_pipeline_error``: the raising step posts ``failure``, once per failure
+       outage with ``group_failures``.
     3. ``after_pipeline_run``: the poster waits for its sibling leaves through
        MLflow, then posts ``success``, a failure summary for a sibling that died
-       without reporting, or ``unknown`` when the wait cap expires.
+       without reporting, or ``unknown`` when the wait cap expires. With
+       ``group_failures``, a finished run posts ``resolved`` after a failure outage.
 
     Posting never raises: any error is logged at WARNING and swallowed, and
     neither the webhook URL nor the bot token is ever logged.
@@ -436,12 +562,21 @@ class NotificationHook:
         definition = self._definition()
         if definition is None or "failure" not in definition["events"]:
             return
-        event = self._event(
-            definition,
-            "failure",
-            node=os.environ.get(KEDRO_AZUREML_MLFLOW_NODE_NAME) or None,
-            error=str(error)[:ERROR_HEAD_CHARS],
-        )
+        node = os.environ.get(KEDRO_AZUREML_MLFLOW_NODE_NAME) or None
+        if definition.get("group_failures"):
+            context = self._run_context()
+            open_outages = self._previous_failure(context, definition["job_name"])
+            self._report_failure(
+                definition,
+                context,
+                open_outages,
+                node=node,
+                error_type=type(error).__name__,
+                error=str(error)[:ERROR_HEAD_CHARS],
+                step_run_id=os.environ.get("MLFLOW_RUN_ID"),
+            )
+            return
+        event = self._event(definition, "failure", node=node, error=str(error)[:ERROR_HEAD_CHARS])
         self._post(definition, event)
 
     @hook_impl
@@ -451,12 +586,15 @@ class NotificationHook:
         if definition is None or os.environ.get(KEDRO_AZUREML_NOTIFY_OUTCOME) != "1":
             return
         events = set(definition["events"])
-        if not events & {"success", "failure", "warning", "recovered"}:
+        if not events & {"success", "failure", "warning", "recovered", "resolved"}:
             return
+        grouped = bool(definition.get("group_failures"))
         siblings = tuple(name for name in os.environ.get(KEDRO_AZUREML_NOTIFY_SIBLINGS, "").split(",") if name)
         outcome = self._await_siblings(siblings, int(definition["wait_timeout"]))
         if outcome.finished:
             degraded = self._report_outage(definition) if events & {"warning", "recovered"} else False
+            if grouped:
+                self._resolve_failures(definition)
             if "success" in events and not (degraded and "warning" in events):
                 self._post(definition, self._event(definition, "success"))
             return
@@ -467,15 +605,215 @@ class NotificationHook:
             )
             return
         if outcome.unreported and "failure" in definition["events"]:
+            if grouped:
+                self._report_unreported(definition, outcome.unreported)
+                return
             self._post(
                 definition,
-                self._event(
-                    definition,
-                    "failure",
-                    node=", ".join(outcome.unreported),
-                    error="step ended without reporting (killed or cancelled)",
-                ),
+                self._event(definition, "failure", node=", ".join(outcome.unreported), error=UNREPORTED_ERROR),
             )
+
+    def _report_failure(
+        self,
+        definition: dict[str, Any],
+        context: tuple[Any, str, str, int] | None,
+        open_outages: Mapping[str, Mapping[str, str]],
+        *,
+        node: str | None,
+        error_type: str,
+        error: str,
+        step_run_id: str | None,
+    ) -> None:
+        """Post a grouped ``failure`` and write its outage on the failing step's run.
+
+        Without a run context nothing is known about the job's history, so the failure
+        posts as the first message of a new outage and no state is written. Never raises.
+
+        Parameters
+        ----------
+        definition : dict of str to Any
+            The stamped definition.
+        context : tuple or None
+            ``(client, experiment_id, root_run_id, run_start_ms)``, or ``None``.
+        open_outages : Mapping of str to Mapping of str to str
+            The previous run's open outages, by signature.
+        node : str or None
+            The failed node.
+        error_type : str
+            The exception's type name.
+        error : str
+            The head of the error text.
+        step_run_id : str or None
+            The MLflow run of the failed step, where the outage is written.
+        """
+        signature = f"{node}|{error_type}"
+        run_start_ms = context[3] if context is not None else 0
+        decision = decide_failure(
+            open_outages,
+            signature,
+            run_start_ms,
+            repeat_ms=int(definition.get("warning_repeat_hours", 24)) * 3_600_000,
+            tolerance_ms=int(definition.get("warning_repeat_tolerance_minutes", 15)) * 60_000,
+        )
+        state = dict(decision.state)
+        if decision.post is not None:
+            event = self._event(
+                definition,
+                "failure",
+                node=node,
+                error=error,
+                error_type=error_type,
+                failing_since=_iso_from_ms(state.get(FAILING_SINCE_TAG)) if context is not None else None,
+                reminder=decision.reminder,
+            )
+            posted_ts = self._post(definition, event, thread_ts=decision.thread, outage=True)
+            if decision.thread is None and posted_ts:
+                state[FAILURE_THREAD_TAG] = posted_ts
+        if context is None:
+            return
+        client, _, root_run_id, _ = context
+        if step_run_id:
+            self._set_tags(client, step_run_id, state)
+        else:
+            logger.warning("kedro-azureml-pipeline: no step run id; not recording the failure outage")
+        self._set_tags(client, root_run_id, {FAILURE_STATE_TAG: FAILING, FAILURE_JOB_TAG: definition["job_name"]})
+
+    def _report_unreported(self, definition: dict[str, Any], unreported: tuple[str, ...]) -> None:
+        """Report each sibling that died without reporting as a grouped failure of its own.
+
+        Each sibling's outage is written on that sibling's own step run, found by its node
+        name under the job's root run. Never raises.
+
+        Parameters
+        ----------
+        definition : dict of str to Any
+            The stamped definition.
+        unreported : tuple of str
+            The siblings' node names.
+        """
+        context = self._run_context()
+        open_outages = self._previous_failure(context, definition["job_name"])
+        run_ids: dict[str, str] = {}
+        if context is not None:
+            client, experiment_id, root_run_id, _ = context
+            try:
+                steps = client.search_runs([experiment_id], filter_string=f"tags.{ROOT_RUN_TAG} = '{root_run_id}'")
+                run_ids = {run.data.tags.get(NODE_NAME_TAG): run.info.run_id for run in steps}
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("kedro-azureml-pipeline: could not read the job's step runs: %s", type(exc).__name__)
+        for name in unreported:
+            self._report_failure(
+                definition,
+                context,
+                open_outages,
+                node=name,
+                error_type=UNREPORTED_ERROR_TYPE,
+                error=UNREPORTED_ERROR,
+                step_run_id=run_ids.get(name),
+            )
+
+    def _resolve_failures(self, definition: dict[str, Any]) -> None:
+        """Post ``resolved`` for each open outage of a failing previous run and mark the run clean.
+
+        Never raises.
+
+        Parameters
+        ----------
+        definition : dict of str to Any
+            The stamped definition.
+        """
+        context = self._run_context()
+        if context is None:
+            return
+        if "resolved" in definition["events"]:
+            for signature, tags in sorted(self._previous_failure(context, definition["job_name"]).items()):
+                node, _, error_type = signature.rpartition("|")
+                event = self._event(
+                    definition,
+                    "resolved",
+                    node=node,
+                    error_type=error_type,
+                    failing_since=_iso_from_ms(tags.get(FAILING_SINCE_TAG)),
+                )
+                self._post(definition, event, thread_ts=tags.get(FAILURE_THREAD_TAG) or None, outage=True)
+        client, _, root_run_id, _ = context
+        self._set_tags(client, root_run_id, {FAILURE_STATE_TAG: CLEAN, FAILURE_JOB_TAG: definition["job_name"]})
+
+    def _run_context(self) -> tuple[Any, str, str, int] | None:
+        """Return ``(client, experiment_id, root_run_id, run_start_ms)`` for this run, or ``None``.
+
+        Missing MLflow, a missing experiment or root run, and a failed read all give ``None``,
+        logged. Never raises.
+        """
+        try:
+            import mlflow
+        except ImportError:
+            logger.warning("kedro-azureml-pipeline: mlflow is not installed; not grouping failures")
+            return None
+        client = mlflow.MlflowClient()
+        root_run_id = os.environ.get("AZUREML_ROOT_RUN_ID", "")
+        try:
+            experiment = self._experiment(client)
+            if experiment is None or not root_run_id:
+                logger.warning("kedro-azureml-pipeline: no experiment or root run; not grouping failures")
+                return None
+            run_start_ms = int(client.get_run(root_run_id).info.start_time)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "kedro-azureml-pipeline: could not read the run for failure grouping: %s", type(exc).__name__
+            )
+            return None
+        return client, experiment.experiment_id, root_run_id, run_start_ms
+
+    @staticmethod
+    def _previous_failure(context: tuple[Any, str, str, int] | None, job_name: str) -> dict[str, dict[str, str]]:
+        """Return the open outages of the job's previous run, by signature.
+
+        The previous run is the job's newest other root run that started before this one
+        and recorded a failure state. It has open outages only when it was failing: one per
+        step run that recorded a signature. No context, no previous run, and a failed
+        lookup (logged) all give no open outage. Never raises.
+        """
+        if context is None:
+            return {}
+        client, experiment_id, root_run_id, run_start_ms = context
+        try:
+            runs = client.search_runs(
+                [experiment_id],
+                filter_string=f"tags.{FAILURE_JOB_TAG} = '{job_name}'",
+                order_by=["attributes.start_time DESC"],
+                max_results=PREVIOUS_RUNS_SCANNED,
+            )
+            previous = next(
+                (
+                    run
+                    for run in runs
+                    if run.info.run_id != root_run_id
+                    and int(run.info.start_time or 0) < run_start_ms
+                    and FAILURE_STATE_TAG in run.data.tags
+                ),
+                None,
+            )
+            if previous is None or previous.data.tags[FAILURE_STATE_TAG] != FAILING:
+                return {}
+            steps = client.search_runs([experiment_id], filter_string=f"tags.{ROOT_RUN_TAG} = '{previous.info.run_id}'")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("kedro-azureml-pipeline: could not read the job's previous failure: %s", type(exc).__name__)
+            return {}
+        return {
+            run.data.tags[FAILURE_SIGNATURE_TAG]: dict(run.data.tags)
+            for run in steps
+            if run.data.tags.get(FAILURE_SIGNATURE_TAG)
+        }
+
+    @staticmethod
+    def _set_tags(client: Any, run_id: str, tags: Mapping[str, str]) -> None:
+        """Write *tags* on *run_id*, logging each tag that cannot be written. Never raises."""
+        for key, value in tags.items():
+            try:
+                client.set_tag(run_id, key, value)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("kedro-azureml-pipeline: could not record %s: %s", key, type(exc).__name__)
 
     def _report_outage(self, definition: dict[str, Any]) -> bool:
         """Post ``warning`` or ``recovered`` for a finished job and write its outage state.
@@ -543,11 +881,7 @@ class NotificationHook:
             posted_ts = self._post(definition, event, thread_ts=decision.thread, outage=True)
             if decision.post == "warning" and decision.thread is None and posted_ts:
                 state[OUTAGE_THREAD_TAG] = posted_ts
-        for key, value in state.items():
-            try:
-                client.set_tag(root_run_id, key, value)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("kedro-azureml-pipeline: could not record %s: %s", key, type(exc).__name__)
+        self._set_tags(client, root_run_id, state)
         return bool(entries)
 
     @staticmethod
@@ -650,7 +984,7 @@ class NotificationHook:
         kind : str
             The event name.
         **extra : Any
-            ``node`` and ``error`` for failure and unknown events.
+            The event's other fields, such as ``node`` and ``error``.
 
         Returns
         -------
@@ -738,8 +1072,9 @@ class NotificationHook:
     ) -> str | None:
         """Post *event* with ``chat.postMessage``, threading outcomes under the run's ``start``.
 
-        An outage message threads under the outage's first warning instead, and the first
-        warning itself posts at top level, since a Slack thread needs a top-level parent.
+        An outage message (degraded or a grouped failure) threads under the outage's first
+        message instead, and that first message posts at top level, since a Slack thread
+        needs a top-level parent.
 
         Parameters
         ----------
