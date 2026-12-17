@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.3.0] - 2026-12-17
+
+This **minor release** includes 2 commits.
+
+
+### Features
+- Report failures once per failure outage  ([#309](https://github.com/stateful-y/kedro-azureml-pipeline/pull/309)) by @gtauzin
+
+### Bug Fixes
+- Pin the linters exactly so lockfile refreshes cannot move them  ([#274](https://github.com/stateful-y/kedro-azureml-pipeline/pull/274)) by @gtauzin
+
+### Contributors
+
+Thanks to all contributors for this release:
+- @gtauzin
+
 ## [0.2.0] - 2026-11-26
 
 This **minor release** includes 2 commits.
