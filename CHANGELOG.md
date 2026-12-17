@@ -12,10 +12,10 @@ This **minor release** includes 2 commits.
 
 
 ### Features
-- Report failures once per failure outage  ([#309](https://github.com/stateful-y/kedro-azureml-pipeline/pull/309)) by @gtauzin
+- Add `group_failures`: one alert per failure outage, with reminders and `resolved`  ([#309](https://github.com/stateful-y/kedro-azureml-pipeline/pull/309)) by @gtauzin
 
 ### Bug Fixes
-- Pin the linters exactly so lockfile refreshes cannot move them  ([#274](https://github.com/stateful-y/kedro-azureml-pipeline/pull/274)) by @gtauzin
+- Pin the lint tools to exact versions so lockfile updates cannot break CI  ([#274](https://github.com/stateful-y/kedro-azureml-pipeline/pull/274)) by @gtauzin
 
 ### Contributors
 
