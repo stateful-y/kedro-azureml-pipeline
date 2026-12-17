@@ -465,7 +465,7 @@ class NotificationConfig(BaseModel):
         ``kedro.warning`` tag on its MLflow run), and ``recovered`` its first clean
         run after one; both compare each run with the job's previous completed run.
         ``resolved`` reports the first finished run after a failure outage, and
-        needs ``group_failures``.
+        needs ``group_failures`` and ``failure``.
     payload : str or None
         ``module.path:function_name`` reference to a payload builder. It is
         called with a [NotificationEvent][kedro_azureml_pipeline.hooks.NotificationEvent]
@@ -589,6 +589,24 @@ class NotificationConfig(BaseModel):
             raise ValueError("token_env and channel must be set together")
         if self.webhook_env is None and self.token_env is None:
             raise ValueError("a notification needs webhook_env, or token_env with channel")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_resolved(self) -> "NotificationConfig":
+        """Require grouped failures for ``resolved``, which reports the end of a failure outage.
+
+        Returns
+        -------
+        NotificationConfig
+            The validated definition.
+
+        Raises
+        ------
+        ValueError
+            If ``resolved`` is in ``events`` without ``group_failures`` or ``failure``.
+        """
+        if "resolved" in self.events and not (self.group_failures and "failure" in self.events):
+            raise ValueError("the resolved event needs group_failures and the failure event")
         return self
 
 

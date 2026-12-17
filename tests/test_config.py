@@ -452,6 +452,13 @@ class TestNotificationConfig:
         assert (cfg.events, cfg.group_failures) == (["failure", "resolved"], True)
 
     @pytest.mark.parametrize(
+        ("events", "group_failures"), [(["failure", "resolved"], False), (["success", "resolved"], True)]
+    )
+    def test_resolved_needs_grouped_failures(self, events, group_failures):
+        with pytest.raises(ValidationError, match="resolved event needs group_failures and the failure event"):
+            NotificationConfig(webhook_env="X", events=events, group_failures=group_failures)
+
+    @pytest.mark.parametrize(
         ("field", "value"), [("warning_repeat_hours", 0), ("warning_repeat_tolerance_minutes", -1)]
     )
     def test_out_of_range_repeat_settings_are_refused(self, field, value):

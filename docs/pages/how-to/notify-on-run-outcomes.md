@@ -56,7 +56,7 @@ Every Kedro node is its own Azure ML step and its own Kedro session, so the plug
 
 Two edge cases keep the "one outcome per job" promise:
 
-- **A sibling leaf died without running its error hook** (killed for memory, cancelled). The outcome step sees the sibling's run failed or killed with no `kedro.error` tag on it, and posts one `failure` naming that sibling. With `group_failures`, each such sibling is a failure outage of its own. A sibling that raised normally carries the tag and already reported, so the outcome step stays silent.
+- **A sibling leaf died without running its error hook** (killed for memory, cancelled). The outcome step sees the sibling's run failed or killed with no `kedro.error` tag on it, and posts one `failure` naming that sibling. A sibling that raised normally carries the tag and already reported, so the outcome step stays silent.
 - **A sibling never reaches a terminal state within `wait_timeout`.** The outcome step posts an `unknown` message naming the pending siblings. Silence is the failure mode this feature exists to remove, so the cap produces a message rather than nothing.
 
 ## Report runs that served degraded output
@@ -134,11 +134,12 @@ The step that raised compares its run with the job's previous run:
   before it.
 - A step that ended without reporting is an outage of its own, with the exception type
   `StepEndedWithoutReporting`.
+- A message that was not delivered is posted by the next failing run of the outage. An
+  outage whose first message was never delivered gets a first message, not a reminder.
 
 The previous run is the job's newest run that started before this one and recorded a
 failure state, so an older run that finishes late never closes a newer run's outage. The
 state is written as `kedro.*` tags on the failing step's own run and on the job's root run.
-Grouped failures do not reply under the run's `start` message.
 
 ## Shape the message
 
@@ -203,7 +204,7 @@ The thread works through MLflow. The announcer step tags the job's root run with
 - Posting uses the standard library with a 10 second timeout. Any error is logged at WARNING and swallowed; a webhook or Slack outage never fails a step. Neither the URL nor the token is ever logged. A reply Slack refuses (for example `not_in_channel` before the app is invited) is logged with Slack's error code.
 - `wait_timeout` must be below the job's `limits.timeout`; configuration loading rejects anything else.
 - A job that enables `success` on a pipeline with more than one leaf must declare `experiment_name` and run with the `mlflow` extra installed, so the outcome step can find its sibling runs. Compilation rejects a multi-leaf job without an experiment name.
-- `group_failures` needs an `experiment_name` and the `mlflow` extra to find the job's previous run. Without them every failure posts at top level, as the first message of a new outage.
+- `group_failures` needs an `experiment_name` and the `mlflow` extra to find the job's previous run. Without them every failure posts at top level, as the first message of a new outage, and `resolved` is never posted.
 
 ## See also
 

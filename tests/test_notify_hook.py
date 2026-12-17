@@ -568,7 +568,7 @@ class TestPayloadBuilder:
         event = seen[0]
         assert event.event == "failure"
         assert event.node == "fit_model"
-        assert event.error == "boom"
+        assert (event.error, event.error_type) == ("boom", "RuntimeError")
         assert event.root_run_id == "root-1"
         assert event.environment == IDENTIFIERS
         assert event.elapsed_seconds == 10
@@ -733,12 +733,6 @@ class TestDecideOutage:
         assert warning_tables((EMPTY, STALE, EMPTY, ":broken")) == ("actual_gas_price", "actual_system_conditions")
 
 
-def _root(run_id, tags=None, start=0):
-    return SimpleNamespace(
-        data=SimpleNamespace(tags=dict(tags or {})), info=SimpleNamespace(run_id=run_id, start_time=start)
-    )
-
-
 def mlflow_store(*, fail=None):
     """An ``mlflow`` module whose client keeps root and step runs and their tags.
 
@@ -790,22 +784,19 @@ def mlflow_store(*, fail=None):
     return mock
 
 
-def outage_mlflow(steps, previous=(), *, start=48 * HOUR_MS, fail=None):
-    """A store holding the current run ``root-1`` with *steps*, and the job's *previous* root runs."""
+def outage_mlflow(steps, previous=None, *, start=48 * HOUR_MS, fail=None):
+    """A store holding the current run ``root-1`` with step runs tagged *steps*, and the job's *previous* root runs."""
     store = mlflow_store(fail=fail)
     store.add("root-1", start=start)
-    for index, step in enumerate(steps):
-        store.add(f"step-{index}", step.data.tags, root="root-1")
-    for run in previous:
-        store.add(run.info.run_id, {JOB_NAME_TAG: "job-a", **run.data.tags}, start=run.info.start_time)
+    for index, tags in enumerate(steps):
+        store.add(f"step-{index}", tags, root="root-1")
+    for run_id, tags in (previous or {}).items():
+        store.add(run_id, {JOB_NAME_TAG: "job-a", **tags})
     return store
 
 
 def _step(name, warning=None):
-    tags = {"kedro.node_name": name}
-    if warning:
-        tags["kedro.warning"] = warning
-    return SimpleNamespace(data=SimpleNamespace(tags=tags), info=SimpleNamespace(status="FINISHED"))
+    return {"kedro.node_name": name, **({"kedro.warning": warning} if warning else {})}
 
 
 OUTAGE_EVENTS = ("failure", "warning", "recovered")
@@ -835,7 +826,7 @@ class TestOutageReporting:
 
     def test_a_reminder_replies_in_the_outage_thread(self, hook, urlopen):
         urlopen.reply = b'{"ok": true, "ts": "300.1"}'
-        previous = [_root("root-1"), _root("root-0", _degraded(since=0, thread="200.5"))]
+        previous = {"root-1": {STATE_TAG: "clean"}, "root-0": _degraded(since=0, thread="200.5")}
         self._run(hook, outage_mlflow([_step("prepare", EMPTY)], previous, start=24 * HOUR_MS), api=True)
 
         (_, body, _) = urlopen[0]
@@ -844,7 +835,7 @@ class TestOutageReporting:
 
     def test_recovery_replies_in_the_outage_thread(self, hook, urlopen):
         urlopen.reply = b'{"ok": true, "ts": "400.1"}'
-        previous = [_root("root-0", _degraded(since=0, thread="200.5"))]
+        previous = {"root-0": _degraded(since=0, thread="200.5")}
         mlflow = outage_mlflow([_step("prepare"), _step("prune")], previous)
         self._run(hook, mlflow, api=True)
 
@@ -856,7 +847,7 @@ class TestOutageReporting:
         assert mlflow.tags["root-1"][STATE_TAG] == "clean"
 
     def test_a_quiet_degraded_run_posts_nothing_and_keeps_the_state(self, hook, urlopen):
-        previous = [_root("root-0", _degraded(since=0))]
+        previous = {"root-0": _degraded(since=0)}
         mlflow = outage_mlflow([_step("prepare", EMPTY)], previous, start=2 * HOUR_MS)
         self._run(hook, mlflow)
 
@@ -864,7 +855,7 @@ class TestOutageReporting:
         assert mlflow.tags["root-1"][LAST_POST_TAG] == "0"
 
     def test_the_webhook_posts_a_separate_message(self, hook, urlopen):
-        previous = [_root("root-0", _degraded(since=0, thread="200.5"))]
+        previous = {"root-0": _degraded(since=0, thread="200.5")}
         self._run(hook, outage_mlflow([_step("prepare", EMPTY)], previous, start=25 * HOUR_MS))
 
         (url, body, _) = urlopen[0]
@@ -914,7 +905,7 @@ class TestOutageReporting:
             hook.after_pipeline_run()
 
         assert urlopen == []
-        assert "not reporting degraded runs" in caplog.text
+        assert "not reading the job's outage state" in caplog.text
 
     def test_mlflow_not_installed_reports_nothing(self, hook, urlopen, monkeypatch, caplog):
         stamp(events=OUTAGE_EVENTS, poster=True)
@@ -922,7 +913,7 @@ class TestOutageReporting:
         hook.after_pipeline_run()
 
         assert urlopen == []
-        assert "not reporting degraded runs" in caplog.text
+        assert "not reading the job's outage state" in caplog.text
 
 
 T0 = int(datetime(2026, 12, 12, 16, tzinfo=UTC).timestamp() * 1000)
@@ -949,8 +940,8 @@ class TestDecideFailure:
             FAILURE_LAST_POST_TAG: str(T0),
         }
 
-    @pytest.mark.parametrize("signature", ["prepare_observation_data|ValueError", "observe_and_predict|KeyError"])
-    def test_another_node_or_exception_type_starts_a_new_outage_and_drops_the_old(self, signature):
+    def test_another_signature_starts_a_new_outage_and_drops_the_old(self):
+        signature = "prepare_observation_data|ValueError"
         decision = decide_failure(_open(), signature, T0 + HOUR_MS, **REPEAT)
         assert (decision.post, decision.thread) == ("failure", None)
         assert decision.state[FAILURE_SIGNATURE_TAG] == signature
@@ -972,8 +963,15 @@ class TestDecideFailure:
         assert decision.state[FAILURE_LAST_POST_TAG] == str(T0 + 24 * HOUR_MS - 10 * MINUTE_MS)
         assert decision.state[FAILING_SINCE_TAG] == str(T0)
 
-    def test_no_reminder_before_the_tolerance(self):
-        assert decide_failure(_open(), SIGNATURE, T0 + 23 * HOUR_MS, **REPEAT).post is None
+    def test_the_reminder_starts_at_the_tolerance_edge(self):
+        edge = T0 + 24 * HOUR_MS - 15 * MINUTE_MS
+        assert decide_failure(_open(), SIGNATURE, edge - 1, **REPEAT).post is None
+        assert decide_failure(_open(), SIGNATURE, edge, **REPEAT).reminder is True
+
+    def test_a_never_announced_outage_posts_a_first_message(self):
+        decision = decide_failure(_open(last_post=0, thread=""), SIGNATURE, T0 + HOUR_MS, **REPEAT)
+        assert (decision.post, decision.reminder, decision.thread) == ("failure", False, None)
+        assert decision.state[FAILING_SINCE_TAG] == str(T0)
 
     def test_the_next_reminder_counts_from_the_last_reminder(self):
         reminded = T0 + 24 * HOUR_MS - 10 * MINUTE_MS
@@ -1100,7 +1098,7 @@ class TestFailureGrouping:
         ("fail", "logged"),
         [
             (FAILURE_JOB_TAG, "could not read the job's previous failure: RuntimeError"),
-            ("get_run", "could not read the run for failure grouping: RuntimeError"),
+            ("get_run", "could not read the job's root run: RuntimeError"),
         ],
     )
     def test_an_unreadable_history_posts_every_failure(self, hook, urlopen, caplog, fail, logged):
@@ -1111,6 +1109,52 @@ class TestFailureGrouping:
 
         assert [text.split()[0] for text in _texts(urlopen)] == ["[failure]", "[failure]"]
         assert logged in caplog.text
+
+    def test_a_client_that_cannot_be_built_posts_the_failure(self, hook, urlopen, caplog):
+        store = mlflow_store()
+        store.MlflowClient.side_effect = RuntimeError("no tracking store")
+        with caplog.at_level(logging.WARNING):
+            _fail(hook, store, "run-0", T0)
+
+        assert len(urlopen) == 1
+        assert "could not read the job's root run: RuntimeError" in caplog.text
+
+    def test_a_refused_first_message_is_posted_again_as_a_first_message(self, hook, urlopen):
+        store = mlflow_store()
+        urlopen.reply = b'{"ok": false, "error": "channel_not_found"}'
+        _fail(hook, store, "run-0", T0, api=True)
+        urlopen.reply = b'{"ok": true, "ts": "500.1"}'
+        _fail(hook, store, "run-1", T0 + HOUR_MS, api=True)
+        _fail(hook, store, "run-2", T0 + 2 * HOUR_MS, api=True)
+
+        assert store.tags["run-0/observe_and_predict"][FAILURE_LAST_POST_TAG] == "0"
+        assert len(urlopen) == 2
+        assert urlopen[1][1]["text"].startswith("[failure] Job A")
+        assert "thread_ts" not in urlopen[1][1]
+        assert store.tags["run-1/observe_and_predict"][FAILURE_THREAD_TAG] == "500.1"
+        assert store.tags["run-1/observe_and_predict"][FAILING_SINCE_TAG] == str(T0)
+
+    def test_a_refused_reminder_is_posted_by_the_next_run(self, hook, urlopen):
+        store = mlflow_store()
+        urlopen.reply = b'{"ok": true, "ts": "500.1"}'
+        _fail(hook, store, "run-0", T0, api=True)
+        urlopen.reply = b'{"ok": false, "error": "ratelimited"}'
+        _fail(hook, store, "run-1", T0 + 24 * HOUR_MS, api=True)
+        urlopen.reply = b'{"ok": true, "ts": "600.1"}'
+        _fail(hook, store, "run-2", T0 + 25 * HOUR_MS, api=True)
+
+        assert store.tags["run-1/observe_and_predict"][FAILURE_LAST_POST_TAG] == str(T0)
+        assert len(urlopen) == 3
+        assert urlopen[2][1]["text"].startswith("[failure] reminder: Job A")
+        assert urlopen[2][1]["thread_ts"] == "500.1"
+
+    def test_a_run_without_a_failure_state_is_not_the_previous_run(self, hook, urlopen):
+        store = mlflow_store()
+        _fail(hook, store, "run-0", T0)
+        store.add("run-1", {FAILURE_JOB_TAG: "job-a"}, start=T0 + HOUR_MS)
+        _fail(hook, store, "run-2", T0 + 2 * HOUR_MS)
+
+        assert len(urlopen) == 1
 
     def test_an_unrecordable_outage_still_posts(self, hook, urlopen, caplog):
         with caplog.at_level(logging.WARNING):
@@ -1137,15 +1181,20 @@ class TestFailureGrouping:
             hook.on_pipeline_error(ValueError("x"))
 
         assert len(urlopen) == 1
-        assert "no experiment or root run; not grouping failures" in caplog.text
+        assert "no experiment or root run; not reading the job's outage state" in caplog.text
 
-    def test_without_mlflow_the_failure_posts(self, hook, urlopen, caplog):
-        stamp(events=GROUPED_EVENTS, group_failures=True)
-        with patch.dict("sys.modules", {"mlflow": None}), caplog.at_level(logging.WARNING):
+    def test_without_mlflow_the_failure_posts_with_no_since(self, hook, urlopen, caplog):
+        seen = []
+        stamp(events=GROUPED_EVENTS, group_failures=True, payload="tests.test_notify_hook:build_blocks")
+        with (
+            patch.dict("sys.modules", {"mlflow": None}),
+            patch("tests.test_notify_hook.build_blocks", side_effect=lambda e: seen.append(e) or {"text": "x"}),
+            caplog.at_level(logging.WARNING),
+        ):
             hook.on_pipeline_error(ValueError("x"))
 
-        assert _texts(urlopen)[0].startswith("[failure]")
-        assert "mlflow is not installed; not grouping failures" in caplog.text
+        assert [(event.event, event.reminder, event.failing_since) for event in seen] == [("failure", False, None)]
+        assert "mlflow is not installed; not reading the job's outage state" in caplog.text
 
 
 class TestFailureResolution:
@@ -1153,10 +1202,10 @@ class TestFailureResolution:
 
     def test_a_finished_run_resolves_each_open_outage_in_its_thread(self, hook, urlopen):
         store = mlflow_store()
-        urlopen.reply = b'{"ok": true, "ts": "500.1"}'
-        _fail(hook, store, "run-0", T0, node="fit_a", api=True)
         urlopen.reply = b'{"ok": true, "ts": "500.2"}'
         _fail(hook, store, "run-0", T0, node="fit_b", error=KeyError("x"), api=True)
+        urlopen.reply = b'{"ok": true, "ts": "500.1"}'
+        _fail(hook, store, "run-0", T0, node="fit_a", api=True)
         _finish(hook, store, "run-1", T0 + HOUR_MS, api=True)
 
         resolved = [body for _, body, _ in urlopen[2:]]
@@ -1169,6 +1218,15 @@ class TestFailureResolution:
             "(ValueError, since 2026-12-12T16:00:00+00:00)."
         )
         assert store.tags["run-1"] == {FAILURE_STATE_TAG: "clean", FAILURE_JOB_TAG: "job-a"}
+
+    def test_a_finished_run_reports_a_degraded_step_and_resolves_the_outage(self, hook, urlopen):
+        store = mlflow_store()
+        _fail(hook, store, "run-0", T0)
+        store.add("run-1/prepare", _step("prepare", EMPTY), root="run-1")
+        _finish(hook, store, "run-1", T0 + HOUR_MS, events=("success", "failure", "warning", "resolved"))
+
+        assert [text.split()[0] for text in _texts(urlopen)] == ["[failure]", "[warning]", "[resolved]"]
+        assert (store.tags["run-1"][STATE_TAG], store.tags["run-1"][FAILURE_STATE_TAG]) == ("degraded", "clean")
 
     def test_a_finished_run_after_a_finished_run_posts_nothing(self, hook, urlopen):
         store = mlflow_store()
@@ -1260,6 +1318,18 @@ class TestFailureResolution:
 
 class TestUngroupedFailures:
     """Without ``group_failures`` every failing run posts, as before."""
+
+    def test_an_unreported_sibling_carries_its_error_type(self, hook, urlopen):
+        seen = []
+        stamp(poster=True, siblings="leaf_a", payload="tests.test_notify_hook:build_blocks")
+        os.environ["MLFLOW_EXPERIMENT_NAME"] = "exp"
+        with (
+            patch.dict("sys.modules", {"mlflow": fake_mlflow([[_run("leaf_a", "KILLED")]])}),
+            patch("tests.test_notify_hook.build_blocks", side_effect=lambda e: seen.append(e) or {"text": "x"}),
+        ):
+            hook.after_pipeline_run()
+
+        assert [event.error_type for event in seen] == ["StepEndedWithoutReporting"]
 
     def test_two_failing_runs_each_post_in_their_start_thread(self, hook, urlopen, slack):
         slack.tags.update({"run-0": {THREAD_TAG: "1.1"}, "run-1": {THREAD_TAG: "2.2"}})

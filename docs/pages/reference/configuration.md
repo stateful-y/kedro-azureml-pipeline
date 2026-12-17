@@ -159,7 +159,7 @@ Each schedule entry has exactly one of `cron` or `recurrence`. See [Schedule pip
 
 ## `notifications`
 
-Reusable named notification definitions. Jobs reference them by name, and the plugin then posts one `start`, one `success`, and one `failure` message per run of the job, whoever submitted it and however many steps it has, to a webhook or through the Slack API. With `group_failures`, it posts one `failure` per failure outage instead of one per failing run.
+Reusable named notification definitions. Jobs reference them by name, and the plugin then posts one `start`, one `success`, and one `failure` message per run of the job, whoever submitted it and however many steps it has, to a webhook or through the Slack API. With `group_failures`, it posts one `failure` per failure outage, plus reminders, instead of one per failing run.
 
 ```yaml
 notifications:
@@ -180,16 +180,16 @@ notifications:
 | `webhook_env` | `null` | Name of the environment variable, inside the step, that holds the webhook URL. The URL itself never appears in configuration |
 | `token_env` | `null` | Name of the environment variable, inside the step, that holds the Slack bot token. Set together with `channel` |
 | `channel` | `null` | Slack channel ID the API posts to. Set together with `token_env` |
-| `events` | required | Events to report: any non-empty subset of `start`, `success`, `failure`, `warning`, `recovered`, `resolved`. `resolved` needs `group_failures` |
+| `events` | required | Events to report: any non-empty subset of `start`, `success`, `failure`, `warning`, `recovered`, `resolved`. `resolved` needs `group_failures` and `failure` |
 | `payload` | `null` | `module.path:function_name` reference to a payload builder called with a [`NotificationEvent`][kedro_azureml_pipeline.hooks.NotificationEvent]; `null` posts a plain `{"text": ...}` payload |
 | `wait_timeout` | `1800` | Seconds the outcome step waits for the job's other leaf steps before posting an outcome-unknown message instead of `success` |
 | `warning_repeat_hours` | `24` | While a job stays degraded, or keeps failing the same way with `group_failures`, hours between reminders of the same outage, measured between run start times |
 | `warning_repeat_tolerance_minutes` | `15` | How many minutes early a reminder may come |
-| `group_failures` | `false` | Report failures once per failure outage: consecutive failing runs that fail in the same node with the same exception type. A reminder follows `warning_repeat_hours`, and the first finished run posts `resolved`. Needs an `experiment_name` and the `mlflow` extra; without them every failure posts at top level |
+| `group_failures` | `false` | Report failures once per failure outage: consecutive failing runs that fail in the same node with the same exception type. A reminder follows `warning_repeat_hours`, and the first finished run posts `resolved`. Needs an `experiment_name` and the `mlflow` extra; without them every failure posts at top level and `resolved` is never posted |
 
 The field is named `events` rather than `on` because YAML 1.1 reads a bare `on` key as the boolean true.
 
-A definition names at least one transport: `webhook_env`, or `token_env` with `channel`. When it names both, a step posts through the API when the token is present in its environment and through the webhook otherwise. The API transport threads the outcome messages under the run's `start` message and also sends them to the channel, except outage messages (`warning`, `recovered`, grouped `failure`, `resolved`), which thread under the outage's first message; see [Notify on run outcomes](../how-to/notify-on-run-outcomes.md#post-through-the-slack-api) for what that requires.
+A definition names at least one transport: `webhook_env`, or `token_env` with `channel`. When it names both, a step posts through the API when the token is present in its environment and through the webhook otherwise. The API transport threads outcome messages under the run's `start` message and outage messages (`warning`, `recovered`, grouped `failure`, `resolved`) under the outage's first message, and also sends every reply to the channel; see [Notify on run outcomes](../how-to/notify-on-run-outcomes.md#post-through-the-slack-api) for what that requires.
 
 Two more rules are checked when the configuration loads or the job compiles:
 
