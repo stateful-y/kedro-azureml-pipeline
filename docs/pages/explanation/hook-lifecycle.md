@@ -52,7 +52,7 @@ If the step fails, `MlflowAzureMLHook.on_pipeline_error` tags the run with error
 
 ## How run notifications work remotely
 
-The one-step-per-node model has a second consequence: Kedro's `before_pipeline_run` and `after_pipeline_run` fire once per node, so no single hook call knows that the *job* started or finished. [`NotificationHook`][kedro_azureml_pipeline.hooks.NotificationHook] gets that knowledge from the generator instead. When a job references a `notifications` definition, the generator stamps the definition into every step's environment as `KEDRO_AZUREML_NOTIFY`, marks one root step as the announcer (`KEDRO_AZUREML_NOTIFY_START`) and one leaf step as the poster (`KEDRO_AZUREML_NOTIFY_OUTCOME` plus the names of its sibling leaves). The announcer posts `start` at its pipeline start, any step that raises posts `failure` from `on_pipeline_error`, and the poster waits in `after_pipeline_run` until every sibling leaf's MLflow run is terminal before posting `success`.
+The one-step-per-node model has a second consequence: Kedro's `before_pipeline_run` and `after_pipeline_run` fire once per node, so no single hook call knows that the *job* started or finished. [`NotificationHook`][kedro_azureml_pipeline.hooks.NotificationHook] gets that knowledge from the generator instead. When a job references a `notifications` definition, the generator stamps the definition into every step's environment as `KEDRO_AZUREML_NOTIFY`, marks one root step as the announcer (`KEDRO_AZUREML_NOTIFY_START`) and one leaf step as the poster (`KEDRO_AZUREML_NOTIFY_OUTCOME` plus the names of its sibling leaves). The announcer posts `start` at its pipeline start, any step that raises posts `failure` from `on_pipeline_error` (once per failure outage, plus reminders, with `group_failures`), and the poster waits in `after_pipeline_run` until every sibling leaf's MLflow run is terminal before posting `success`.
 
 That wait is why the feature leans on [`MlflowAzureMLHook`][kedro_azureml_pipeline.hooks.MlflowAzureMLHook]: the sibling runs are found by the `kedro.node_name` tag it writes, and a sibling that failed without running its own error hook is recognised by the missing `kedro.error` tag. The hook is inert whenever `KEDRO_AZUREML_NOTIFY` is absent, which is every local run. See [Notify on run outcomes](../how-to/notify-on-run-outcomes.md) for the setup.
 
@@ -64,6 +64,16 @@ writes the outage state back on the current root run. Only finished runs write a
 a failure in the middle of an outage neither ends it nor resets its reminder clock. Azure
 ML's MLflow store refuses a backticked tag key and a key containing a filter keyword, which
 is why these tags have plain names.
+
+`group_failures` needs the same memory for failures, but there the failing step writes it,
+and two steps of one run can fail at the same moment. Each failing step therefore writes its
+outage (node and exception type, start, last message, thread) on its own step run, which no
+other step writes, and marks the root run `kedro.notify_failure_state = failing`. The poster
+of a finished run marks it `clean`, and for a killed sibling it writes the outage on that
+sibling's run. The job's previous run is found by its own tag, `kedro.notify_failure_job`,
+not by `kedro.job_name`, so a long series of failing runs never fills the poster's window of
+recent runs and hides the degraded state. Only runs that started before the current one
+count, so an older run that finishes late never reads a newer run's state.
 
 ## Writing hooks that work in both contexts
 
