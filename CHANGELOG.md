@@ -12,7 +12,7 @@ This **patch release** includes 1 commit.
 
 
 ### Bug Fixes
-- Record a failure outage on the Azure ML step run  ([#311](https://github.com/stateful-y/kedro-azureml-pipeline/pull/311)) by @gtauzin
+- Fix `group_failures` in Azure ML, where every failure posted as a new outage  ([#311](https://github.com/stateful-y/kedro-azureml-pipeline/pull/311)) by @gtauzin
 
 ### Contributors
 
