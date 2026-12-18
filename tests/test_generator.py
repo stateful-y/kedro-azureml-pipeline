@@ -92,10 +92,10 @@ class TestPipelineGeneration:
             )
 
             az_pipeline = generator.generate()
-            for node in dummy_pipeline_deterministic_tag.nodes:
-                assert az_pipeline.jobs[node.name].component.is_deterministic == ("deterministic" in node.tags), (
-                    "is_deterministic property does not match node tag"
-                )
+            for pipeline_node in dummy_pipeline_deterministic_tag.nodes:
+                assert az_pipeline.jobs[pipeline_node.name].component.is_deterministic == (
+                    "deterministic" in pipeline_node.tags
+                ), "is_deterministic property does not match node tag"
 
 
 #: The suffix-execution tests need a POSIX shell. On Windows runners ``bash``
@@ -189,11 +189,12 @@ class TestComputeResources:
             )
 
             az_pipeline = generator.generate()
-            for node in dummy_pipeline_compute_tag.nodes:
-                if node.tags:
+            for pipeline_node in dummy_pipeline_compute_tag.nodes:
+                if pipeline_node.tags:
                     assert all(
-                        dummy_plugin_config.compute.root[tag].cluster_name == az_pipeline.jobs[node.name]["compute"]
-                        for tag in node.tags
+                        dummy_plugin_config.compute.root[tag].cluster_name
+                        == az_pipeline.jobs[pipeline_node.name]["compute"]
+                        for tag in pipeline_node.tags
                     ), "compute settings don't match"
 
     def test_instance_type_reaches_every_step_and_the_payload(
@@ -278,8 +279,8 @@ class TestEnvironmentVariables:
                 catalog=multi_catalog,
             )
 
-            for node in generator.generate().jobs.values():
-                assert node.environment_variables["ABC"] == "def"
+            for job in generator.generate().jobs.values():
+                assert job.environment_variables["ABC"] == "def"
 
     def test_no_retry_settings_on_any_step(self, dummy_plugin_config, dummy_pipeline, multi_catalog):
         """Command steps carry no retry settings, and the SDK accepts the result.
@@ -341,11 +342,11 @@ class TestEnvironmentVariables:
             assert not any("limits" in w for w in warnings), warnings
 
             payload = az_pipeline._to_rest_object().as_dict()
-            for node in payload["properties"]["jobs"].values():
-                assert "limits" in node, sorted(node)
+            for job in payload["properties"]["jobs"].values():
+                assert "limits" in job, sorted(job)
                 # Seconds become an ISO 8601 duration only if a schema serializer
                 # handled the value; a passed-through object would not convert.
-                assert node["limits"]["timeout"] == "PT30M", node["limits"]
+                assert job["limits"]["timeout"] == "PT30M", job["limits"]
 
     def test_no_limits_by_default(self, dummy_plugin_config, dummy_pipeline, multi_catalog):
         """Without limits_config, steps run uncapped."""
@@ -373,8 +374,8 @@ class TestEnvironmentVariables:
                 catalog=multi_catalog,
             )
 
-            for node in generator.generate().jobs.values():
-                assert node.environment_variables["KEDRO_ENV"] == "dev"
+            for job in generator.generate().jobs.values():
+                assert job.environment_variables["KEDRO_ENV"] == "dev"
 
     def test_explicit_kedro_env_overrides_auto(self, dummy_plugin_config, dummy_pipeline, multi_catalog):
         pipeline_name = "unit_test_pipeline"
@@ -388,8 +389,8 @@ class TestEnvironmentVariables:
                 catalog=multi_catalog,
             )
 
-            for node in generator.generate().jobs.values():
-                assert node.environment_variables["KEDRO_ENV"] == "staging"
+            for job in generator.generate().jobs.values():
+                assert job.environment_variables["KEDRO_ENV"] == "staging"
 
 
 class TestFactoryPatternHandling:
