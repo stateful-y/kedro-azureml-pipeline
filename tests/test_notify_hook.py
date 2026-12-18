@@ -989,14 +989,17 @@ GROUPED_EVENTS = ("failure", "resolved")
 
 
 def _fail(hook, store, root, start, node="observe_and_predict", error=None, **stamp_kwargs):
-    """Fail the step running *node* in run *root*, which started at *start*."""
+    """Fail the step running *node* in run *root*, which started at *start*.
+
+    As in Azure ML, only ``AZUREML_RUN_ID`` names the step run: MLflow removed ``MLFLOW_RUN_ID``.
+    """
     store.add(root, start=start)
     step = f"{root}/{node}"
     store.add(step, {"kedro.node_name": node}, root=root, status="FAILED")
     stamp(events=stamp_kwargs.pop("events", GROUPED_EVENTS), group_failures=True, **stamp_kwargs)
     os.environ.update({
         "AZUREML_ROOT_RUN_ID": root,
-        "MLFLOW_RUN_ID": step,
+        "AZUREML_RUN_ID": step,
         "MLFLOW_EXPERIMENT_NAME": "exp",
         KEDRO_AZUREML_MLFLOW_NODE_NAME: node,
     })
@@ -1168,6 +1171,7 @@ class TestFailureGrouping:
         store.add("run-0", start=T0)
         stamp(events=GROUPED_EVENTS, group_failures=True)
         os.environ.update({"AZUREML_ROOT_RUN_ID": "run-0", "MLFLOW_EXPERIMENT_NAME": "exp"})
+        del os.environ["AZUREML_RUN_ID"]
         with patch.dict("sys.modules", {"mlflow": store}), caplog.at_level(logging.WARNING):
             hook.on_pipeline_error(ValueError("x"))
 
