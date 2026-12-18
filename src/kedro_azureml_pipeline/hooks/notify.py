@@ -52,6 +52,7 @@ from kedro_azureml_pipeline.constants import (
     KEDRO_AZUREML_NOTIFY_SIBLINGS,
     KEDRO_AZUREML_NOTIFY_START,
 )
+from kedro_azureml_pipeline.hooks.mlflow import set_run_tags, step_run_id
 
 logger = logging.getLogger(__name__)
 
@@ -571,8 +572,7 @@ class NotificationHook:
                 node=node,
                 error_type=type(error).__name__,
                 error=str(error)[:ERROR_HEAD_CHARS],
-                # MLflow deletes MLFLOW_RUN_ID when the step resumes its run; Azure ML names the step job after it.
-                step_run_id=os.environ.get("MLFLOW_RUN_ID") or os.environ.get("AZUREML_RUN_ID"),
+                step_run_id=step_run_id(),
             )
             return
         event = self._event(
@@ -686,10 +686,10 @@ class NotificationHook:
             return
         client, _, root_run_id, _ = context
         if step_run_id:
-            self._set_tags(client, step_run_id, state)
+            set_run_tags(client, step_run_id, state)
         else:
             logger.warning("kedro-azureml-pipeline: no step run id; not recording the failure outage")
-        self._set_tags(client, root_run_id, {FAILURE_STATE_TAG: FAILING, FAILURE_JOB_TAG: definition["job_name"]})
+        set_run_tags(client, root_run_id, {FAILURE_STATE_TAG: FAILING, FAILURE_JOB_TAG: definition["job_name"]})
 
     def _report_unreported(self, definition: dict[str, Any], unreported: tuple[str, ...]) -> None:
         """Report each sibling that died without reporting as a grouped failure of its own.
@@ -751,7 +751,7 @@ class NotificationHook:
                 )
                 self._post(definition, event, thread_ts=tags.get(FAILURE_THREAD_TAG) or None, outage=True)
         client, _, root_run_id, _ = context
-        self._set_tags(client, root_run_id, {FAILURE_STATE_TAG: CLEAN, FAILURE_JOB_TAG: definition["job_name"]})
+        set_run_tags(client, root_run_id, {FAILURE_STATE_TAG: CLEAN, FAILURE_JOB_TAG: definition["job_name"]})
 
     def _run_context(self) -> tuple[Any, str, str, int] | None:
         """Return ``(client, experiment_id, root_run_id, run_start_ms)`` for this run, or ``None``.
@@ -816,15 +816,6 @@ class NotificationHook:
             if run.data.tags.get(FAILURE_SIGNATURE_TAG)
         }
 
-    @staticmethod
-    def _set_tags(client: Any, run_id: str, tags: Mapping[str, str]) -> None:
-        """Write *tags* on *run_id*, logging each tag that cannot be written. Never raises."""
-        for key, value in tags.items():
-            try:
-                client.set_tag(run_id, key, value)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("kedro-azureml-pipeline: could not record %s: %s", key, type(exc).__name__)
-
     def _report_outage(self, definition: dict[str, Any], context: tuple[Any, str, str, int] | None) -> bool:
         """Post ``warning`` or ``recovered`` for a finished job and write its outage state.
 
@@ -882,7 +873,7 @@ class NotificationHook:
             posted_ts = self._post(definition, event, thread_ts=decision.thread, outage=True)
             if decision.post == "warning" and decision.thread is None and posted_ts:
                 state[OUTAGE_THREAD_TAG] = posted_ts
-        self._set_tags(client, root_run_id, state)
+        set_run_tags(client, root_run_id, state)
         return bool(entries)
 
     @staticmethod
