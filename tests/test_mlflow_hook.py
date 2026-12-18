@@ -1,9 +1,12 @@
 """Tests for MlflowAzureMLHook and MLflow integration."""
 
+import logging
 import os
 from unittest.mock import MagicMock, patch
 
 import pytest
+from kedro.framework.hooks import hook_impl
+from kedro.framework.hooks.manager import _create_hook_manager
 
 from kedro_azureml_pipeline.constants import (
     KEDRO_AZUREML_MLFLOW_ENABLED,
@@ -20,6 +23,7 @@ MLFLOW_ENV_VARS = [
     KEDRO_AZUREML_MLFLOW_RUN_NAME,
     "MLFLOW_EXPERIMENT_NAME",
     "MLFLOW_RUN_ID",
+    "AZUREML_RUN_ID",
     "KEDRO_ENV",
 ]
 
@@ -277,68 +281,122 @@ class TestBeforePipelineRun:
             )
 
 
-class TestOnPipelineError:
-    """``on_pipeline_error`` hook MLflow failure tracking."""
+def _fail(hook, error=None):
+    hook.on_pipeline_error(
+        error=error or RuntimeError("something broke"), run_params={}, pipeline=MagicMock(), catalog=MagicMock()
+    )
 
-    def test_noop_when_disabled(self, hook):
-        hook.on_pipeline_error(
-            error=RuntimeError("boom"),
-            run_params={},
-            pipeline=MagicMock(),
-            catalog=MagicMock(),
+
+@pytest.fixture
+def failing_step():
+    """A step of an Azure ML job with the MLflow integration on and no active run left."""
+    os.environ[KEDRO_AZUREML_MLFLOW_ENABLED] = "1"
+    os.environ[KEDRO_AZUREML_MLFLOW_NODE_NAME] = "train_model"
+    os.environ["AZUREML_RUN_ID"] = "step-1"
+    mock_mlflow = MagicMock()
+    mock_mlflow.active_run.return_value = None
+    with patch.dict("sys.modules", {"mlflow": mock_mlflow}):
+        yield mock_mlflow
+
+
+def _tags(mock_mlflow):
+    return [c.args for c in mock_mlflow.MlflowClient.return_value.set_tag.call_args_list]
+
+
+class TestOnPipelineError:
+    """``on_pipeline_error`` tags the failed step's run by id."""
+
+    def test_noop_when_disabled(self, hook, caplog):
+        mock_mlflow = MagicMock()
+        with patch.dict("sys.modules", {"mlflow": mock_mlflow}), caplog.at_level(logging.WARNING):
+            _fail(hook)
+
+        mock_mlflow.MlflowClient.assert_not_called()
+        assert not caplog.records
+
+    def test_tags_the_azureml_step_run_when_no_run_is_active(self, hook, failing_step):
+        _fail(hook)
+
+        assert _tags(failing_step) == [
+            ("step-1", "kedro.error", "something broke"),
+            ("step-1", "kedro.failed_node", "train_model"),
+        ]
+
+    def test_tags_the_mlflow_run_id_when_it_is_set(self, hook, failing_step):
+        os.environ["MLFLOW_RUN_ID"] = "run-a"
+
+        _fail(hook)
+
+        assert {args[0] for args in _tags(failing_step)} == {"run-a"}
+
+    def test_truncates_long_error_message(self, hook, failing_step):
+        _fail(hook, RuntimeError("x" * 500))
+
+        assert _tags(failing_step)[0] == ("step-1", "kedro.error", "x" * 250)
+
+    def test_an_error_without_a_readable_message_is_tagged_with_its_type(self, hook, failing_step):
+        class UnreadableError(RuntimeError):
+            def __str__(self):
+                raise ValueError("no message")
+
+        _fail(hook, UnreadableError())
+
+        assert _tags(failing_step)[0] == ("step-1", "kedro.error", "UnreadableError")
+
+    def test_without_a_node_only_the_error_is_tagged(self, hook, failing_step):
+        del os.environ[KEDRO_AZUREML_MLFLOW_NODE_NAME]
+
+        _fail(hook)
+
+        assert _tags(failing_step) == [("step-1", "kedro.error", "something broke")]
+
+    def test_without_a_run_id_nothing_is_written(self, hook, failing_step, caplog):
+        del os.environ["AZUREML_RUN_ID"]
+
+        with caplog.at_level(logging.WARNING):
+            _fail(hook)
+
+        failing_step.MlflowClient.assert_not_called()
+        assert "no step run id; not recording the step's error" in caplog.text
+
+    def test_a_refused_write_is_logged_and_not_raised(self, hook, failing_step, caplog):
+        failing_step.MlflowClient.return_value.set_tag.side_effect = RuntimeError("down")
+
+        with caplog.at_level(logging.WARNING):
+            _fail(hook)
+
+        assert "could not record kedro.error: RuntimeError" in caplog.text
+        assert "could not record kedro.failed_node: RuntimeError" in caplog.text
+
+    def test_a_client_that_cannot_be_built_is_logged_and_not_raised(self, hook, failing_step, caplog):
+        failing_step.MlflowClient.side_effect = RuntimeError("no tracking uri")
+
+        with caplog.at_level(logging.WARNING):
+            _fail(hook)
+
+        assert "could not record the step's error: RuntimeError" in caplog.text
+
+    def test_the_tags_are_written_before_kedro_mlflow_ends_the_run(self, failing_step):
+        # Registered after the plugin hook, kedro-mlflow's hook would run first without tryfirst.
+        calls = []
+        failing_step.MlflowClient.return_value.set_tag.side_effect = lambda run_id, key, value: calls.append(key)
+        failing_step.end_run.side_effect = lambda *args, **kwargs: calls.append("end_run")
+
+        class KedroMlflowHook:
+            @hook_impl
+            def on_pipeline_error(self, error, run_params, pipeline, catalog):
+                import mlflow
+
+                mlflow.end_run("FAILED")
+
+        hook_manager = _create_hook_manager()
+        hook_manager.register(MlflowAzureMLHook())
+        hook_manager.register(KedroMlflowHook())
+        hook_manager.hook.on_pipeline_error(
+            error=RuntimeError("boom"), run_params={}, pipeline=MagicMock(), catalog=MagicMock()
         )
 
-    def test_tags_run_with_error(self, hook):
-        os.environ[KEDRO_AZUREML_MLFLOW_ENABLED] = "1"
-        os.environ[KEDRO_AZUREML_MLFLOW_NODE_NAME] = "train_model"
-
-        mock_mlflow = MagicMock()
-        mock_mlflow.active_run.return_value = MagicMock()
-
-        with patch.dict("sys.modules", {"mlflow": mock_mlflow}):
-            hook.on_pipeline_error(
-                error=RuntimeError("something broke"),
-                run_params={},
-                pipeline=MagicMock(),
-                catalog=MagicMock(),
-            )
-
-        mock_mlflow.set_tag.assert_any_call("kedro.error", "something broke")
-        mock_mlflow.set_tag.assert_any_call("kedro.failed_node", "train_model")
-
-    def test_noop_when_no_active_run(self, hook):
-        os.environ[KEDRO_AZUREML_MLFLOW_ENABLED] = "1"
-
-        mock_mlflow = MagicMock()
-        mock_mlflow.active_run.return_value = None
-
-        with patch.dict("sys.modules", {"mlflow": mock_mlflow}):
-            hook.on_pipeline_error(
-                error=RuntimeError("boom"),
-                run_params={},
-                pipeline=MagicMock(),
-                catalog=MagicMock(),
-            )
-
-        mock_mlflow.set_tag.assert_not_called()
-
-    def test_truncates_long_error_message(self, hook):
-        os.environ[KEDRO_AZUREML_MLFLOW_ENABLED] = "1"
-
-        mock_mlflow = MagicMock()
-        mock_mlflow.active_run.return_value = MagicMock()
-        long_error = "x" * 500
-
-        with patch.dict("sys.modules", {"mlflow": mock_mlflow}):
-            hook.on_pipeline_error(
-                error=RuntimeError(long_error),
-                run_params={},
-                pipeline=MagicMock(),
-                catalog=MagicMock(),
-            )
-
-        error_tag_call = [c for c in mock_mlflow.set_tag.call_args_list if c[0][0] == "kedro.error"][0]
-        assert len(error_tag_call[0][1]) == 250
+        assert calls == ["kedro.error", "kedro.failed_node", "end_run"]
 
     def test_noop_when_mlflow_not_installed(self, hook):
         """When mlflow is not importable, ``on_pipeline_error`` is a no-op."""
@@ -354,9 +412,4 @@ class TestOnPipelineError:
             return real_import(name, *args, **kwargs)
 
         with patch("builtins.__import__", side_effect=mock_import):
-            hook.on_pipeline_error(
-                error=RuntimeError("boom"),
-                run_params={},
-                pipeline=MagicMock(),
-                catalog=MagicMock(),
-            )
+            _fail(hook)

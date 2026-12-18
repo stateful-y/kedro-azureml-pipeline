@@ -48,7 +48,7 @@ The coordination works as follows:
 3. `MlflowAzureMLHook.before_pipeline_run` calls `mlflow.set_experiment()` and `mlflow.start_run()` with the Azure ML run ID, then tags the run with Kedro metadata (node name, pipeline name, environment)
 4. kedro-mlflow's own hook then fires and finds an already-active run pointing at the correct experiment
 
-If the step fails, `MlflowAzureMLHook.on_pipeline_error` tags the run with error details so the failure is visible in the MLflow UI.
+If the step fails, `MlflowAzureMLHook.on_pipeline_error` tags the step's run with `kedro.error` and `kedro.failed_node`, so the failure is visible in the MLflow UI. It also fires before kedro-mlflow's hook, which ends the run and marks it FAILED. The notification poster (next section) relies on this order: it reads a FAILED step without `kedro.error` as a step that ended without reporting. The hook writes the tags by run id, so they land even when no run is active.
 
 ## How run notifications work remotely
 
