@@ -571,7 +571,8 @@ class NotificationHook:
                 node=node,
                 error_type=type(error).__name__,
                 error=str(error)[:ERROR_HEAD_CHARS],
-                step_run_id=os.environ.get("MLFLOW_RUN_ID"),
+                # MLflow deletes MLFLOW_RUN_ID when the step resumes its run; Azure ML names the step job after it.
+                step_run_id=os.environ.get("MLFLOW_RUN_ID") or os.environ.get("AZUREML_RUN_ID"),
             )
             return
         event = self._event(
