@@ -334,6 +334,15 @@ class TestOnPipelineError:
 
         assert _tags(failing_step)[0] == ("step-1", "kedro.error", "x" * 250)
 
+    def test_an_error_without_a_readable_message_is_tagged_with_its_type(self, hook, failing_step):
+        class UnreadableError(RuntimeError):
+            def __str__(self):
+                raise ValueError("no message")
+
+        _fail(hook, UnreadableError())
+
+        assert _tags(failing_step)[0] == ("step-1", "kedro.error", "UnreadableError")
+
     def test_without_a_node_only_the_error_is_tagged(self, hook, failing_step):
         del os.environ[KEDRO_AZUREML_MLFLOW_NODE_NAME]
 

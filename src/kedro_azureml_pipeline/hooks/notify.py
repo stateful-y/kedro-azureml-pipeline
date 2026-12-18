@@ -45,6 +45,8 @@ from typing import Any
 from kedro.framework.hooks import hook_impl
 
 from kedro_azureml_pipeline.constants import (
+    ERROR_HEAD_CHARS,
+    ERROR_TAG,
     KEDRO_AZUREML_MLFLOW_EXPERIMENT_NAME,
     KEDRO_AZUREML_MLFLOW_NODE_NAME,
     KEDRO_AZUREML_NOTIFY,
@@ -52,17 +54,15 @@ from kedro_azureml_pipeline.constants import (
     KEDRO_AZUREML_NOTIFY_SIBLINGS,
     KEDRO_AZUREML_NOTIFY_START,
 )
-from kedro_azureml_pipeline.hooks.mlflow import set_run_tags, step_run_id
+from kedro_azureml_pipeline.hooks.mlflow import get_step_run_id_or_none, set_run_tags
 
 logger = logging.getLogger(__name__)
 
 POST_TIMEOUT_SECONDS = 10
 POLL_INTERVAL_SECONDS = 15
-ERROR_HEAD_CHARS = 250
 TERMINAL_RUN_STATUSES = frozenset({"FINISHED", "FAILED", "KILLED"})
 ROOT_RUN_TAG = "mlflow.rootRunId"
 NODE_NAME_TAG = "kedro.node_name"
-ERROR_TAG = "kedro.error"
 THREAD_TAG = "kedro.notify_thread"
 # The degraded marking a step writes: ``table:reason:last_data`` entries joined by ``;``.
 WARNING_TAG = "kedro.warning"
@@ -572,7 +572,7 @@ class NotificationHook:
                 node=node,
                 error_type=type(error).__name__,
                 error=str(error)[:ERROR_HEAD_CHARS],
-                step_run_id=step_run_id(),
+                step_run_id=get_step_run_id_or_none(),
             )
             return
         event = self._event(

@@ -3,6 +3,8 @@
 This hook fires **before** kedro-mlflow's own hook (via ``tryfirst=True``)
 and sets environment variables / MLflow run metadata so that kedro-mlflow
 logs to the correct experiment and tags each child run with node context.
+When a step fails, it tags the step's run with the error. The notification hook
+shares ``get_step_run_id_or_none`` and ``set_run_tags`` with it.
 
 The hook is completely inactive unless the ``KEDRO_AZUREML_MLFLOW_ENABLED``
 environment variable is set to ``"1"`` (injected by the pipeline generator).
@@ -16,6 +18,8 @@ from typing import Any
 from kedro.framework.hooks import hook_impl
 
 from kedro_azureml_pipeline.constants import (
+    ERROR_HEAD_CHARS,
+    ERROR_TAG,
     KEDRO_AZUREML_MLFLOW_ENABLED,
     KEDRO_AZUREML_MLFLOW_EXPERIMENT_NAME,
     KEDRO_AZUREML_MLFLOW_NODE_NAME,
@@ -25,16 +29,17 @@ from kedro_azureml_pipeline.constants import (
 logger = logging.getLogger(__name__)
 
 
-def step_run_id() -> str | None:
-    """Return the MLflow run id of the current Azure ML step, or ``None`` outside one.
+def get_step_run_id_or_none() -> str | None:
+    """Return ``MLFLOW_RUN_ID``, else ``AZUREML_RUN_ID``, else ``None``.
 
-    MLflow deletes ``MLFLOW_RUN_ID`` when a run that used it ends, so ``AZUREML_RUN_ID`` is the
-    fallback: Azure ML names a step job after its MLflow run.
+    MLflow's ``start_run`` deletes ``MLFLOW_RUN_ID`` when it resumes a run from it, and
+    ``end_run`` deletes it too, so ``AZUREML_RUN_ID`` is the fallback: Azure ML names a step job
+    after its MLflow run.
 
     Returns
     -------
     str or None
-        The step's run id.
+        The step's run id, or ``None`` when neither variable is set.
     """
     return os.environ.get("MLFLOW_RUN_ID") or os.environ.get("AZUREML_RUN_ID") or None
 
@@ -206,7 +211,7 @@ class MlflowAzureMLHook:
         except ImportError:
             return
 
-        run_id = step_run_id()
+        run_id = get_step_run_id_or_none()
         if run_id is None:
             logger.warning("kedro-azureml-pipeline: no step run id; not recording the step's error")
             return
@@ -215,7 +220,11 @@ class MlflowAzureMLHook:
         except Exception as exc:  # noqa: BLE001
             logger.warning("kedro-azureml-pipeline: could not record the step's error: %s", type(exc).__name__)
             return
-        tags = {"kedro.error": str(error)[:250]}
+        try:
+            message = str(error)
+        except Exception:  # noqa: BLE001
+            message = type(error).__name__
+        tags = {ERROR_TAG: message[:ERROR_HEAD_CHARS]}
         node_name = os.environ.get(KEDRO_AZUREML_MLFLOW_NODE_NAME, "")
         if node_name:
             tags["kedro.failed_node"] = node_name
