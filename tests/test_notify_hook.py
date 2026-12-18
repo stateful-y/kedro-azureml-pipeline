@@ -3,6 +3,8 @@
 import json
 import logging
 import os
+import re
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -39,6 +41,7 @@ ENV_VARS = [
     KEDRO_AZUREML_MLFLOW_NODE_NAME,
     KEDRO_AZUREML_MLFLOW_EXPERIMENT_NAME,
     "MLFLOW_EXPERIMENT_NAME",
+    "MLFLOW_RUN_ID",
     "KEDRO_ENV",
     "AZUREML_RUN_ID",
     "AZUREML_ROOT_RUN_ID",
@@ -79,6 +82,7 @@ def stamp(
     siblings="",
     api=False,
     webhook=True,
+    group_failures=False,
 ):
     """Put the generator's stamped definition and markers into the environment.
 
@@ -92,6 +96,7 @@ def stamp(
         "events": list(events),
         "payload": payload,
         "wait_timeout": wait_timeout,
+        "group_failures": group_failures,
         "job_name": "job-a",
         "display_name": "Job A",
         "pipeline_name": "training",
@@ -563,7 +568,7 @@ class TestPayloadBuilder:
         event = seen[0]
         assert event.event == "failure"
         assert event.node == "fit_model"
-        assert event.error == "boom"
+        assert (event.error, event.error_type) == ("boom", "RuntimeError")
         assert event.root_run_id == "root-1"
         assert event.environment == IDENTIFIERS
         assert event.elapsed_seconds == 10
@@ -602,17 +607,59 @@ class TestHelpers:
         event = NotificationEvent("start", "job-a", "Job A", "training", "prod", root_run_id="root-9")
         assert default_payload(event)["text"].endswith("started. Run: root-9")
 
+    def test_default_payload_renders_a_failure_reminder(self):
+        event = NotificationEvent(
+            "failure",
+            "job-a",
+            "Job A",
+            "training",
+            "prod",
+            node="predict",
+            error="boom",
+            reminder=True,
+            failing_since="2026-12-12T16:00:00+00:00",
+        )
+        assert default_payload(event) == {
+            "text": "[failure] reminder: Job A (pipeline training, env prod) still fails in node predict "
+            "since 2026-12-12T16:00:00+00:00: boom"
+        }
+
+    def test_default_payload_renders_resolved(self):
+        event = NotificationEvent(
+            "resolved",
+            "job-a",
+            "Job A",
+            "training",
+            "prod",
+            node="predict",
+            error_type="ValueError",
+            failing_since="2026-12-12T16:00:00+00:00",
+        )
+        assert default_payload(event) == {
+            "text": "[resolved] Job A (pipeline training, env prod) no longer fails in node predict "
+            "(ValueError, since 2026-12-12T16:00:00+00:00)."
+        }
+
     def test_sibling_outcome_defaults(self):
         assert SiblingOutcome(finished=True) == SiblingOutcome(True, (), (), ())
 
 
 from kedro_azureml_pipeline.hooks.notify import (  # noqa: E402
     DEGRADED_SINCE_TAG,
+    FAILING_SINCE_TAG,
+    FAILURE_JOB_TAG,
+    FAILURE_LAST_POST_TAG,
+    FAILURE_SIGNATURE_TAG,
+    FAILURE_STATE_TAG,
+    FAILURE_THREAD_TAG,
     JOB_NAME_TAG,
     LAST_POST_TAG,
     OUTAGE_THREAD_TAG,
+    PREVIOUS_RUNS_SCANNED,
+    ROOT_RUN_TAG,
     STATE_TAG,
     WARNING_TABLES_TAG,
+    decide_failure,
     decide_outage,
     warning_tables,
 )
@@ -686,23 +733,43 @@ class TestDecideOutage:
         assert warning_tables((EMPTY, STALE, EMPTY, ":broken")) == ("actual_gas_price", "actual_system_conditions")
 
 
-def _root(run_id, tags=None, start=0):
-    return SimpleNamespace(
-        data=SimpleNamespace(tags=dict(tags or {})), info=SimpleNamespace(run_id=run_id, start_time=start)
-    )
+def mlflow_store(*, fail=None):
+    """An ``mlflow`` module whose client keeps root and step runs and their tags.
 
-
-def outage_mlflow(steps, previous=(), *, start=48 * HOUR_MS, fail=None):
-    """An ``mlflow`` module serving the job's step runs, its previous runs, and the root's start."""
+    ``add`` registers a run; a step run carries ``mlflow.rootRunId``. A search filters on
+    its single ``tags.<key> = '<value>'`` condition, newest start first when ordered, and
+    honours ``max_results``. ``fail`` makes a search whose filter contains it, ``set_tag``
+    or ``get_run`` raise.
+    """
     mock = MagicMock()
     client = mock.MlflowClient.return_value
     client.get_experiment_by_name.return_value = SimpleNamespace(experiment_id="exp-1")
+    runs: dict[str, SimpleNamespace] = {}
     tags: dict[str, dict[str, str]] = {}
 
-    def search(_ids, filter_string="", **kwargs):
+    def add(run_id, run_tags=None, *, start=0, root=None, status="FINISHED"):
+        stored = tags.setdefault(run_id, {})
+        stored.update(run_tags or {})
+        if root:
+            stored[ROOT_RUN_TAG] = root
+        runs.setdefault(
+            run_id,
+            SimpleNamespace(data=SimpleNamespace(tags=stored), info=SimpleNamespace(run_id=run_id, start_time=start)),
+        ).info.status = status
+
+    def search(_ids, filter_string="", order_by=None, max_results=None):
         if fail and fail in filter_string:
             raise RuntimeError("search refused")
-        return list(previous) if JOB_NAME_TAG in filter_string else list(steps)
+        key, value = re.fullmatch(r"tags\.(\S+) = '(.*)'", filter_string).groups()
+        found = [run for run in runs.values() if run.data.tags.get(key) == value]
+        if order_by:
+            found.sort(key=lambda run: run.info.start_time, reverse=True)
+        return found[:max_results] if max_results else found
+
+    def get_run(run_id):
+        if fail == "get_run":
+            raise RuntimeError("run unreadable")
+        return runs[run_id]
 
     def set_tag(run_id, key, value):
         if fail == "set_tag":
@@ -710,17 +777,26 @@ def outage_mlflow(steps, previous=(), *, start=48 * HOUR_MS, fail=None):
         tags.setdefault(run_id, {})[key] = value
 
     client.search_runs.side_effect = search
-    client.get_run.side_effect = lambda run_id: _root(run_id, tags.get(run_id), start)
+    client.get_run.side_effect = get_run
     client.set_tag.side_effect = set_tag
+    mock.add = add
     mock.tags = tags
     return mock
 
 
+def outage_mlflow(steps, previous=None, *, start=48 * HOUR_MS, fail=None):
+    """A store holding the current run ``root-1`` with step runs tagged *steps*, and the job's *previous* root runs."""
+    store = mlflow_store(fail=fail)
+    store.add("root-1", start=start)
+    for index, tags in enumerate(steps):
+        store.add(f"step-{index}", tags, root="root-1")
+    for run_id, tags in (previous or {}).items():
+        store.add(run_id, {JOB_NAME_TAG: "job-a", **tags})
+    return store
+
+
 def _step(name, warning=None):
-    tags = {"kedro.node_name": name}
-    if warning:
-        tags["kedro.warning"] = warning
-    return SimpleNamespace(data=SimpleNamespace(tags=tags), info=SimpleNamespace(status="FINISHED"))
+    return {"kedro.node_name": name, **({"kedro.warning": warning} if warning else {})}
 
 
 OUTAGE_EVENTS = ("failure", "warning", "recovered")
@@ -750,7 +826,7 @@ class TestOutageReporting:
 
     def test_a_reminder_replies_in_the_outage_thread(self, hook, urlopen):
         urlopen.reply = b'{"ok": true, "ts": "300.1"}'
-        previous = [_root("root-1"), _root("root-0", _degraded(since=0, thread="200.5"))]
+        previous = {"root-1": {STATE_TAG: "clean"}, "root-0": _degraded(since=0, thread="200.5")}
         self._run(hook, outage_mlflow([_step("prepare", EMPTY)], previous, start=24 * HOUR_MS), api=True)
 
         (_, body, _) = urlopen[0]
@@ -759,7 +835,7 @@ class TestOutageReporting:
 
     def test_recovery_replies_in_the_outage_thread(self, hook, urlopen):
         urlopen.reply = b'{"ok": true, "ts": "400.1"}'
-        previous = [_root("root-0", _degraded(since=0, thread="200.5"))]
+        previous = {"root-0": _degraded(since=0, thread="200.5")}
         mlflow = outage_mlflow([_step("prepare"), _step("prune")], previous)
         self._run(hook, mlflow, api=True)
 
@@ -771,7 +847,7 @@ class TestOutageReporting:
         assert mlflow.tags["root-1"][STATE_TAG] == "clean"
 
     def test_a_quiet_degraded_run_posts_nothing_and_keeps_the_state(self, hook, urlopen):
-        previous = [_root("root-0", _degraded(since=0))]
+        previous = {"root-0": _degraded(since=0)}
         mlflow = outage_mlflow([_step("prepare", EMPTY)], previous, start=2 * HOUR_MS)
         self._run(hook, mlflow)
 
@@ -779,7 +855,7 @@ class TestOutageReporting:
         assert mlflow.tags["root-1"][LAST_POST_TAG] == "0"
 
     def test_the_webhook_posts_a_separate_message(self, hook, urlopen):
-        previous = [_root("root-0", _degraded(since=0, thread="200.5"))]
+        previous = {"root-0": _degraded(since=0, thread="200.5")}
         self._run(hook, outage_mlflow([_step("prepare", EMPTY)], previous, start=25 * HOUR_MS))
 
         (url, body, _) = urlopen[0]
@@ -829,7 +905,7 @@ class TestOutageReporting:
             hook.after_pipeline_run()
 
         assert urlopen == []
-        assert "not reporting degraded runs" in caplog.text
+        assert "not reading the job's outage state" in caplog.text
 
     def test_mlflow_not_installed_reports_nothing(self, hook, urlopen, monkeypatch, caplog):
         stamp(events=OUTAGE_EVENTS, poster=True)
@@ -837,4 +913,435 @@ class TestOutageReporting:
         hook.after_pipeline_run()
 
         assert urlopen == []
-        assert "not reporting degraded runs" in caplog.text
+        assert "not reading the job's outage state" in caplog.text
+
+
+T0 = int(datetime(2026, 12, 12, 16, tzinfo=UTC).timestamp() * 1000)
+MINUTE_MS = 60_000
+SIGNATURE = "observe_and_predict|ValueError"
+
+
+def _open(since=T0, last_post=T0, thread="500.1"):
+    outage = {FAILURE_SIGNATURE_TAG: SIGNATURE, FAILING_SINCE_TAG: str(since), FAILURE_LAST_POST_TAG: str(last_post)}
+    if thread:
+        outage[FAILURE_THREAD_TAG] = thread
+    return {SIGNATURE: outage}
+
+
+class TestDecideFailure:
+    """Every cell of the failure decision table, on run start times."""
+
+    def test_a_failure_with_no_open_outage_starts_one(self):
+        decision = decide_failure({}, SIGNATURE, T0, **REPEAT)
+        assert (decision.post, decision.reminder, decision.thread) == ("failure", False, None)
+        assert decision.state == {
+            FAILURE_SIGNATURE_TAG: SIGNATURE,
+            FAILING_SINCE_TAG: str(T0),
+            FAILURE_LAST_POST_TAG: str(T0),
+        }
+
+    def test_another_signature_starts_a_new_outage_and_drops_the_old(self):
+        signature = "prepare_observation_data|ValueError"
+        decision = decide_failure(_open(), signature, T0 + HOUR_MS, **REPEAT)
+        assert (decision.post, decision.thread) == ("failure", None)
+        assert decision.state[FAILURE_SIGNATURE_TAG] == signature
+        assert decision.state[FAILING_SINCE_TAG] == str(T0 + HOUR_MS)
+
+    def test_the_same_failure_within_the_interval_posts_nothing_and_carries_the_outage(self):
+        decision = decide_failure(_open(), SIGNATURE, T0 + 23 * HOUR_MS, **REPEAT)
+        assert decision.post is None
+        assert decision.state == {
+            FAILURE_SIGNATURE_TAG: SIGNATURE,
+            FAILING_SINCE_TAG: str(T0),
+            FAILURE_LAST_POST_TAG: str(T0),
+            FAILURE_THREAD_TAG: "500.1",
+        }
+
+    def test_a_reminder_comes_inside_the_tolerance(self):
+        decision = decide_failure(_open(), SIGNATURE, T0 + 24 * HOUR_MS - 10 * MINUTE_MS, **REPEAT)
+        assert (decision.post, decision.reminder, decision.thread) == ("failure", True, "500.1")
+        assert decision.state[FAILURE_LAST_POST_TAG] == str(T0 + 24 * HOUR_MS - 10 * MINUTE_MS)
+        assert decision.state[FAILING_SINCE_TAG] == str(T0)
+
+    def test_the_reminder_starts_at_the_tolerance_edge(self):
+        edge = T0 + 24 * HOUR_MS - 15 * MINUTE_MS
+        assert decide_failure(_open(), SIGNATURE, edge - 1, **REPEAT).post is None
+        assert decide_failure(_open(), SIGNATURE, edge, **REPEAT).reminder is True
+
+    def test_a_never_announced_outage_posts_a_first_message(self):
+        decision = decide_failure(_open(last_post=0, thread=""), SIGNATURE, T0 + HOUR_MS, **REPEAT)
+        assert (decision.post, decision.reminder, decision.thread) == ("failure", False, None)
+        assert decision.state[FAILING_SINCE_TAG] == str(T0)
+
+    def test_the_next_reminder_counts_from_the_last_reminder(self):
+        reminded = T0 + 24 * HOUR_MS - 10 * MINUTE_MS
+        assert decide_failure(_open(last_post=reminded), SIGNATURE, T0 + 47 * HOUR_MS, **REPEAT).post is None
+        decision = decide_failure(_open(last_post=reminded), SIGNATURE, T0 + 47 * HOUR_MS + 40 * MINUTE_MS, **REPEAT)
+        assert (decision.post, decision.reminder) == ("failure", True)
+
+    def test_an_outage_without_a_thread_reminds_at_top_level(self):
+        decision = decide_failure(_open(thread=""), SIGNATURE, T0 + 24 * HOUR_MS, **REPEAT)
+        assert (decision.post, decision.thread) == ("failure", None)
+        assert FAILURE_THREAD_TAG not in decision.state
+
+
+GROUPED_EVENTS = ("failure", "resolved")
+
+
+def _fail(hook, store, root, start, node="observe_and_predict", error=None, **stamp_kwargs):
+    """Fail the step running *node* in run *root*, which started at *start*.
+
+    As in Azure ML, only ``AZUREML_RUN_ID`` names the step run: MLflow removed ``MLFLOW_RUN_ID``.
+    """
+    store.add(root, start=start)
+    step = f"{root}/{node}"
+    store.add(step, {"kedro.node_name": node}, root=root, status="FAILED")
+    stamp(events=stamp_kwargs.pop("events", GROUPED_EVENTS), group_failures=True, **stamp_kwargs)
+    os.environ.update({
+        "AZUREML_ROOT_RUN_ID": root,
+        "AZUREML_RUN_ID": step,
+        "MLFLOW_EXPERIMENT_NAME": "exp",
+        KEDRO_AZUREML_MLFLOW_NODE_NAME: node,
+    })
+    with patch.dict("sys.modules", {"mlflow": store}):
+        hook.on_pipeline_error(error or ValueError(f"no data at {start}"))
+
+
+def _finish(hook, store, root, start, *, killed=(), **stamp_kwargs):
+    """Run the poster of run *root*, which started at *start*, with *killed* sibling leaves."""
+    store.add(root, start=start)
+    for name in killed:
+        store.add(f"{root}/{name}", {"kedro.node_name": name}, root=root, status="KILLED")
+    events = stamp_kwargs.pop("events", GROUPED_EVENTS)
+    stamp(events=events, group_failures=True, poster=True, siblings=",".join(killed), **stamp_kwargs)
+    os.environ.update({"AZUREML_ROOT_RUN_ID": root, "MLFLOW_EXPERIMENT_NAME": "exp"})
+    with patch.dict("sys.modules", {"mlflow": store}):
+        hook.after_pipeline_run()
+
+
+def _texts(urlopen):
+    return [body["text"] for _, body, _ in urlopen]
+
+
+class TestFailureGrouping:
+    """A failing step of a grouped job posts once per failure outage and records it."""
+
+    def test_the_same_failure_on_every_run_posts_once(self, hook, urlopen):
+        store = mlflow_store()
+        for index in range(3):
+            _fail(hook, store, f"run-{index}", T0 + index * HOUR_MS)
+
+        assert len(urlopen) == 1
+        assert _texts(urlopen)[0].startswith("[failure] Job A (pipeline training, env prod) failed in node observe_and")
+        assert store.tags["run-2/observe_and_predict"][FAILURE_SIGNATURE_TAG] == SIGNATURE
+        assert store.tags["run-2/observe_and_predict"][FAILING_SINCE_TAG] == str(T0)
+        assert store.tags["run-2"] == {FAILURE_STATE_TAG: "failing", FAILURE_JOB_TAG: "job-a"}
+
+    @pytest.mark.parametrize(
+        ("node", "error"), [("prepare_observation_data", ValueError("x")), ("observe_and_predict", KeyError("x"))]
+    )
+    def test_another_node_or_exception_type_posts_again(self, hook, urlopen, node, error):
+        store = mlflow_store()
+        _fail(hook, store, "run-0", T0)
+        _fail(hook, store, "run-1", T0 + HOUR_MS, node=node, error=error)
+
+        assert len(urlopen) == 2
+
+    def test_a_failure_after_a_finished_run_posts_again(self, hook, urlopen):
+        store = mlflow_store()
+        _fail(hook, store, "run-0", T0)
+        _finish(hook, store, "run-1", T0 + HOUR_MS)
+        _fail(hook, store, "run-2", T0 + 2 * HOUR_MS)
+
+        assert [text.split()[0] for text in _texts(urlopen)] == ["[failure]", "[resolved]", "[failure]"]
+
+    def test_two_steps_failing_differently_in_one_run_are_two_outages(self, hook, urlopen):
+        store = mlflow_store()
+        _fail(hook, store, "run-0", T0, node="fit_a")
+        _fail(hook, store, "run-0", T0, node="fit_b", error=KeyError("x"))
+        _fail(hook, store, "run-1", T0 + HOUR_MS, node="fit_a")
+
+        assert len(urlopen) == 2
+        assert store.tags["run-0/fit_a"][FAILURE_SIGNATURE_TAG] == "fit_a|ValueError"
+        assert store.tags["run-0/fit_b"][FAILURE_SIGNATURE_TAG] == "fit_b|KeyError"
+
+    def test_the_first_failure_opens_a_thread_and_the_reminder_replies_in_it(self, hook, urlopen):
+        store = mlflow_store()
+        urlopen.reply = b'{"ok": true, "ts": "500.1"}'
+        _fail(hook, store, "run-0", T0, api=True)
+        urlopen.reply = b'{"ok": true, "ts": "600.1"}'
+        _fail(hook, store, "run-1", T0 + 24 * HOUR_MS - 10 * MINUTE_MS, api=True)
+
+        first, reminder = (body for _, body, _ in urlopen)
+        assert "thread_ts" not in first
+        assert store.tags["run-0/observe_and_predict"][FAILURE_THREAD_TAG] == "500.1"
+        assert (reminder["thread_ts"], reminder["reply_broadcast"]) == ("500.1", True)
+        assert reminder["text"].startswith("[failure] reminder: Job A")
+        assert "since 2026-12-12T16:00:00+00:00" in reminder["text"]
+        assert store.tags["run-1/observe_and_predict"][FAILURE_THREAD_TAG] == "500.1"
+
+    def test_a_run_that_started_later_is_not_the_previous_run(self, hook, urlopen):
+        store = mlflow_store()
+        _fail(hook, store, "run-930", T0 + 30 * MINUTE_MS)
+        _fail(hook, store, "run-900", T0)
+
+        assert len(urlopen) == 2
+
+    def test_failing_runs_stay_out_of_the_degraded_lookup(self, hook, urlopen):
+        store = mlflow_store()
+        store.add("degraded", {JOB_NAME_TAG: "job-a", **_degraded()}, start=T0 - HOUR_MS)
+        for index in range(PREVIOUS_RUNS_SCANNED + 10):
+            _fail(hook, store, f"run-{index}", T0 + index * HOUR_MS)
+
+        assert JOB_NAME_TAG not in store.tags["run-0"]
+        previous = NotificationHook._previous_run_tags(store.MlflowClient(), "exp-1", "job-a", "next")
+        assert previous[STATE_TAG] == "degraded"
+
+    @pytest.mark.parametrize(
+        ("fail", "logged"),
+        [
+            (FAILURE_JOB_TAG, "could not read the job's previous failure: RuntimeError"),
+            ("get_run", "could not read the job's root run: RuntimeError"),
+        ],
+    )
+    def test_an_unreadable_history_posts_every_failure(self, hook, urlopen, caplog, fail, logged):
+        store = mlflow_store(fail=fail)
+        with caplog.at_level(logging.WARNING):
+            _fail(hook, store, "run-0", T0)
+            _fail(hook, store, "run-1", T0 + HOUR_MS)
+
+        assert [text.split()[0] for text in _texts(urlopen)] == ["[failure]", "[failure]"]
+        assert logged in caplog.text
+
+    def test_a_client_that_cannot_be_built_posts_the_failure(self, hook, urlopen, caplog):
+        store = mlflow_store()
+        store.MlflowClient.side_effect = RuntimeError("no tracking store")
+        with caplog.at_level(logging.WARNING):
+            _fail(hook, store, "run-0", T0)
+
+        assert len(urlopen) == 1
+        assert "could not read the job's root run: RuntimeError" in caplog.text
+
+    def test_a_refused_first_message_is_posted_again_as_a_first_message(self, hook, urlopen):
+        store = mlflow_store()
+        urlopen.reply = b'{"ok": false, "error": "channel_not_found"}'
+        _fail(hook, store, "run-0", T0, api=True)
+        urlopen.reply = b'{"ok": true, "ts": "500.1"}'
+        _fail(hook, store, "run-1", T0 + HOUR_MS, api=True)
+        _fail(hook, store, "run-2", T0 + 2 * HOUR_MS, api=True)
+
+        assert store.tags["run-0/observe_and_predict"][FAILURE_LAST_POST_TAG] == "0"
+        assert len(urlopen) == 2
+        assert urlopen[1][1]["text"].startswith("[failure] Job A")
+        assert "thread_ts" not in urlopen[1][1]
+        assert store.tags["run-1/observe_and_predict"][FAILURE_THREAD_TAG] == "500.1"
+        assert store.tags["run-1/observe_and_predict"][FAILING_SINCE_TAG] == str(T0)
+
+    def test_a_refused_reminder_is_posted_by_the_next_run(self, hook, urlopen):
+        store = mlflow_store()
+        urlopen.reply = b'{"ok": true, "ts": "500.1"}'
+        _fail(hook, store, "run-0", T0, api=True)
+        urlopen.reply = b'{"ok": false, "error": "ratelimited"}'
+        _fail(hook, store, "run-1", T0 + 24 * HOUR_MS, api=True)
+        urlopen.reply = b'{"ok": true, "ts": "600.1"}'
+        _fail(hook, store, "run-2", T0 + 25 * HOUR_MS, api=True)
+
+        assert store.tags["run-1/observe_and_predict"][FAILURE_LAST_POST_TAG] == str(T0)
+        assert len(urlopen) == 3
+        assert urlopen[2][1]["text"].startswith("[failure] reminder: Job A")
+        assert urlopen[2][1]["thread_ts"] == "500.1"
+
+    def test_a_run_without_a_failure_state_is_not_the_previous_run(self, hook, urlopen):
+        store = mlflow_store()
+        _fail(hook, store, "run-0", T0)
+        store.add("run-1", {FAILURE_JOB_TAG: "job-a"}, start=T0 + HOUR_MS)
+        _fail(hook, store, "run-2", T0 + 2 * HOUR_MS)
+
+        assert len(urlopen) == 1
+
+    def test_an_unrecordable_outage_still_posts(self, hook, urlopen, caplog):
+        with caplog.at_level(logging.WARNING):
+            _fail(hook, mlflow_store(fail="set_tag"), "run-0", T0)
+
+        assert len(urlopen) == 1
+        assert f"could not record {FAILURE_SIGNATURE_TAG}: RuntimeError" in caplog.text
+
+    def test_a_step_without_a_run_id_posts_and_records_the_root_only(self, hook, urlopen, caplog):
+        store = mlflow_store()
+        store.add("run-0", start=T0)
+        stamp(events=GROUPED_EVENTS, group_failures=True)
+        os.environ.update({"AZUREML_ROOT_RUN_ID": "run-0", "MLFLOW_EXPERIMENT_NAME": "exp"})
+        del os.environ["AZUREML_RUN_ID"]
+        with patch.dict("sys.modules", {"mlflow": store}), caplog.at_level(logging.WARNING):
+            hook.on_pipeline_error(ValueError("x"))
+
+        assert len(urlopen) == 1
+        assert store.tags["run-0"][FAILURE_STATE_TAG] == "failing"
+        assert "no step run id; not recording the failure outage" in caplog.text
+
+    def test_without_an_experiment_the_failure_posts(self, hook, urlopen, caplog):
+        stamp(events=GROUPED_EVENTS, group_failures=True)
+        with patch.dict("sys.modules", {"mlflow": mlflow_store()}), caplog.at_level(logging.WARNING):
+            hook.on_pipeline_error(ValueError("x"))
+
+        assert len(urlopen) == 1
+        assert "no experiment or root run; not reading the job's outage state" in caplog.text
+
+    def test_without_mlflow_the_failure_posts_with_no_since(self, hook, urlopen, caplog):
+        seen = []
+        stamp(events=GROUPED_EVENTS, group_failures=True, payload="tests.test_notify_hook:build_blocks")
+        with (
+            patch.dict("sys.modules", {"mlflow": None}),
+            patch("tests.test_notify_hook.build_blocks", side_effect=lambda e: seen.append(e) or {"text": "x"}),
+            caplog.at_level(logging.WARNING),
+        ):
+            hook.on_pipeline_error(ValueError("x"))
+
+        assert [(event.event, event.reminder, event.failing_since) for event in seen] == [("failure", False, None)]
+        assert "mlflow is not installed; not reading the job's outage state" in caplog.text
+
+
+class TestFailureResolution:
+    """The poster of a grouped job resolves failure outages and reports killed steps."""
+
+    def test_a_finished_run_resolves_each_open_outage_in_its_thread(self, hook, urlopen):
+        store = mlflow_store()
+        urlopen.reply = b'{"ok": true, "ts": "500.2"}'
+        _fail(hook, store, "run-0", T0, node="fit_b", error=KeyError("x"), api=True)
+        urlopen.reply = b'{"ok": true, "ts": "500.1"}'
+        _fail(hook, store, "run-0", T0, node="fit_a", api=True)
+        _finish(hook, store, "run-1", T0 + HOUR_MS, api=True)
+
+        resolved = [body for _, body, _ in urlopen[2:]]
+        assert [(body["thread_ts"], body["reply_broadcast"]) for body in resolved] == [
+            ("500.1", True),
+            ("500.2", True),
+        ]
+        assert resolved[0]["text"].startswith(
+            "[resolved] Job A (pipeline training, env prod) no longer fails in node fit_a "
+            "(ValueError, since 2026-12-12T16:00:00+00:00)."
+        )
+        assert store.tags["run-1"] == {FAILURE_STATE_TAG: "clean", FAILURE_JOB_TAG: "job-a"}
+
+    def test_a_finished_run_reports_a_degraded_step_and_resolves_the_outage(self, hook, urlopen):
+        store = mlflow_store()
+        _fail(hook, store, "run-0", T0)
+        store.add("run-1/prepare", _step("prepare", EMPTY), root="run-1")
+        _finish(hook, store, "run-1", T0 + HOUR_MS, events=("success", "failure", "warning", "resolved"))
+
+        assert [text.split()[0] for text in _texts(urlopen)] == ["[failure]", "[warning]", "[resolved]"]
+        assert (store.tags["run-1"][STATE_TAG], store.tags["run-1"][FAILURE_STATE_TAG]) == ("degraded", "clean")
+
+    def test_a_finished_run_after_a_finished_run_posts_nothing(self, hook, urlopen):
+        store = mlflow_store()
+        _finish(hook, store, "run-0", T0)
+        _finish(hook, store, "run-1", T0 + HOUR_MS)
+
+        assert urlopen == []
+
+    def test_an_outage_replaced_by_another_failure_is_not_resolved(self, hook, urlopen):
+        store = mlflow_store()
+        _fail(hook, store, "run-0", T0)
+        _fail(hook, store, "run-1", T0 + HOUR_MS, node="prepare_observation_data")
+        _finish(hook, store, "run-2", T0 + 2 * HOUR_MS)
+
+        assert len(urlopen) == 3
+        assert "no longer fails in node prepare_observation_data" in _texts(urlopen)[2]
+
+    def test_an_older_run_finishing_late_does_not_resolve_a_newer_outage(self, hook, urlopen):
+        store = mlflow_store()
+        _fail(hook, store, "run-930", T0 + 30 * MINUTE_MS)
+        _finish(hook, store, "run-900", T0)
+        _fail(hook, store, "run-next", T0 + 21 * HOUR_MS)
+
+        assert [text.split()[0] for text in _texts(urlopen)] == ["[failure]"]
+        assert store.tags["run-900"][FAILURE_STATE_TAG] == "clean"
+
+    def test_unsubscribed_resolved_posts_nothing_but_marks_the_run_clean(self, hook, urlopen):
+        store = mlflow_store()
+        _fail(hook, store, "run-0", T0, events=("failure",))
+        _finish(hook, store, "run-1", T0 + HOUR_MS, events=("failure",))
+
+        assert len(urlopen) == 1
+        assert store.tags["run-1"][FAILURE_STATE_TAG] == "clean"
+
+    def test_killed_leaves_are_one_outage_each_and_grouped_across_runs(self, hook, urlopen):
+        store = mlflow_store()
+        _finish(hook, store, "run-0", T0, killed=("leaf_a", "leaf_b"))
+        _finish(hook, store, "run-1", T0 + HOUR_MS, killed=("leaf_a",))
+
+        assert len(urlopen) == 2
+        assert all("step ended without reporting" in text for text in _texts(urlopen))
+        assert store.tags["run-0/leaf_a"][FAILURE_SIGNATURE_TAG] == "leaf_a|StepEndedWithoutReporting"
+        assert store.tags["run-1/leaf_a"][FAILING_SINCE_TAG] == str(T0)
+        assert store.tags["run-1"][FAILURE_STATE_TAG] == "failing"
+
+    def test_unreadable_step_runs_still_report_killed_leaves(self, hook, urlopen, caplog):
+        store = mlflow_store(fail=ROOT_RUN_TAG)
+        store.add("run-0", start=T0)
+        stamp(events=GROUPED_EVENTS, group_failures=True)
+        os.environ.update({"AZUREML_ROOT_RUN_ID": "run-0", "MLFLOW_EXPERIMENT_NAME": "exp"})
+        definition = json.loads(os.environ[KEDRO_AZUREML_NOTIFY])
+        with patch.dict("sys.modules", {"mlflow": store}), caplog.at_level(logging.WARNING):
+            hook._report_unreported(definition, ("leaf_a",))
+
+        assert len(urlopen) == 1
+        assert "could not read the job's step runs: RuntimeError" in caplog.text
+        assert "no step run id" in caplog.text
+
+    def test_killed_leaves_without_a_run_context_post_without_state(self, hook, urlopen):
+        store = mlflow_store(fail="get_run")
+        _finish(hook, store, "run-0", T0, killed=("leaf_a",))
+
+        assert len(urlopen) == 1
+        assert FAILURE_SIGNATURE_TAG not in store.tags["run-0/leaf_a"]
+
+    def test_an_unreadable_run_still_finishes_quietly(self, hook, urlopen):
+        _finish(hook, mlflow_store(fail="get_run"), "run-0", T0)
+
+        assert urlopen == []
+
+    def test_an_unreadable_history_resolves_nothing_and_marks_the_run_clean(self, hook, urlopen, caplog):
+        store = mlflow_store(fail=FAILURE_JOB_TAG)
+        with caplog.at_level(logging.WARNING):
+            _finish(hook, store, "run-0", T0)
+
+        assert urlopen == []
+        assert store.tags["run-0"][FAILURE_STATE_TAG] == "clean"
+
+    def test_an_unrecordable_clean_state_still_resolves(self, hook, urlopen, caplog):
+        store = mlflow_store()
+        _fail(hook, store, "run-0", T0)
+        store.MlflowClient.return_value.set_tag.side_effect = RuntimeError("tag refused")
+        with caplog.at_level(logging.WARNING):
+            _finish(hook, store, "run-1", T0 + HOUR_MS)
+
+        assert [text.split()[0] for text in _texts(urlopen)] == ["[failure]", "[resolved]"]
+        assert f"could not record {FAILURE_STATE_TAG}: RuntimeError" in caplog.text
+
+
+class TestUngroupedFailures:
+    """Without ``group_failures`` every failing run posts, as before."""
+
+    def test_an_unreported_sibling_carries_its_error_type(self, hook, urlopen):
+        seen = []
+        stamp(poster=True, siblings="leaf_a", payload="tests.test_notify_hook:build_blocks")
+        os.environ["MLFLOW_EXPERIMENT_NAME"] = "exp"
+        with (
+            patch.dict("sys.modules", {"mlflow": fake_mlflow([[_run("leaf_a", "KILLED")]])}),
+            patch("tests.test_notify_hook.build_blocks", side_effect=lambda e: seen.append(e) or {"text": "x"}),
+        ):
+            hook.after_pipeline_run()
+
+        assert [event.error_type for event in seen] == ["StepEndedWithoutReporting"]
+
+    def test_two_failing_runs_each_post_in_their_start_thread(self, hook, urlopen, slack):
+        slack.tags.update({"run-0": {THREAD_TAG: "1.1"}, "run-1": {THREAD_TAG: "2.2"}})
+        urlopen.reply = b'{"ok": true}'
+        for root in ("run-0", "run-1"):
+            stamp(api=True)
+            os.environ["AZUREML_ROOT_RUN_ID"] = root
+            hook.on_pipeline_error(ValueError("same"))
+
+        assert [body["thread_ts"] for _, body, _ in urlopen] == ["1.1", "2.2"]
+        assert not any(FAILURE_STATE_TAG in tags for tags in slack.tags.values())
